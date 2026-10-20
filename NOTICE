@@ -1,0 +1,12 @@
+Frost Notifications is an independent macOS integration for peon-ping.
+
+peon-ping: https://github.com/PeonPing/peon-ping
+Upstream license: https://github.com/PeonPing/peon-ping/blob/main/LICENSE
+
+The upstream MIT copyright and permission notice is retained in LICENSE for
+integration code adapted from peon-ping. Peon itself is a separate dependency.
+No sound packs, app binaries, or upstream Git history are distributed here.
+
+Codex, Claude, and the app icons shown in documentation belong to their
+respective owners. This project is not affiliated with OpenAI or Anthropic.
+Documentation screenshots use synthetic project and chat labels.
