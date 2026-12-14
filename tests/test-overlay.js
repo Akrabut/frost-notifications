@@ -76,18 +76,40 @@ for (const invalid of [undefined, null, '', '134', true, {}, -1, NaN, Infinity])
 }
 console.log('compact duration labels and missing timing checks passed');
 
-assert.equal(typeof ctx.frostPatternChoice, 'function', 'pattern choice must be made once before drawing');
-for (const name of ['doodles', 'contours', 'grain', 'none']) {
-  assert.equal(ctx.frostPatternChoice(name, 0.5), name, 'explicit pattern preference is retained');
+const illustrated = ['doodles', 'orbit', 'garden', 'studio', 'waves', 'prism'];
+const patterns = [...illustrated, 'contours', 'grain'];
+const rolls = Array.from({length: 120}, (_, i) => i / 120);
+for (const mode of ['illustrated', 'random', 'unsupported']) {
+  const expected = mode === 'illustrated' ? illustrated : patterns;
+  for (const recent of [[], ...expected.map(name => [name]), expected.slice(0, 4)]) {
+    const selected = new Set(rolls.map(r => ctx.frostPatternChoice(mode, r, recent)));
+    assert.deepEqual(selected, new Set(expected.filter(name => !recent.includes(name))));
+  }
 }
-for (const [random, expected] of [[0, 'doodles'], [0.32, 'doodles'], [0.34, 'contours'], [0.66, 'contours'], [0.67, 'grain'], [1, 'grain']]) {
-  assert.equal(ctx.frostPatternChoice('random', random), expected, 'random choice stays in the curated families');
-  assert.equal(ctx.frostPatternChoice('unsupported', random), expected, 'invalid pattern preference falls back to a curated family');
+for (const name of [...patterns, 'none']) {
+  assert.equal(ctx.frostPatternChoice(name, 0.5, [name]), name, 'explicit preferences may repeat');
 }
-assert.equal(ctx.frostPatternChoice('random', -1), 'doodles');
-assert.equal(ctx.frostPatternChoice('random', Infinity), 'doodles');
-assert.equal(ctx.frostPatternChoice('random', NaN), 'doodles');
-console.log('pattern preferences and random family boundaries passed');
+for (const r of [-1, Infinity, NaN]) assert.equal(ctx.frostPatternChoice('random', r), 'doodles');
+assert.equal(ctx.frostPatternChoice('random', 1), 'grain');
+const paired = ['aurora', 'sorbet', 'citrus', 'twilight', 'sunset', 'reef', 'iris', 'lagoon'];
+for (const dark of [false, true]) {
+  const names = dark ? ['slate', 'plum', 'forest', 'ocean', 'ember'] : ['mist', 'lilac', 'sage', 'sand', 'rose'];
+  const tint = (choice, roll, previous) => ctx.frostTintChoice(dark, choice, 'example-chat', roll, previous);
+  const all = [...names, ...paired];
+  for (const recent of [[], ...all.map(name => [name]), all.slice(-4)]) {
+    assert.deepEqual(new Set(rolls.map(r => tint('random', r, recent))), new Set(all.filter(name => !recent.includes(name))));
+  }
+  for (const name of [...all, dark ? 'graphite' : 'pearl']) assert.equal(tint(name, 1, [name]), name);
+  for (const name of ['constructor', '__proto__', 'invalid']) assert.ok(all.includes(tint(name, 1)));
+  assert.equal(tint('none', .7), '');
+  const fixed = tint('session', .25);
+  assert.equal(fixed, dark ? 'ocean' : 'sand');
+  [...names, dark ? 'graphite' : 'pearl'].forEach((name, index) => {
+    assert.equal(ctx.frostTintChoice(dark, 'session', String(index), 0, [name]), name);
+  });
+  assert.equal(tint('session', .75, [fixed]), fixed);
+}
+console.log('pattern families, paired colors, session stability and burst variety passed');
 
 assert.equal(typeof ctx.frostCountdownTick, 'function', 'hover must pause the real countdown with one cumulative budget');
 function clock(duration = 7) { return { duration, lastTime: 0, elapsed: 0, paused: 0 }; }

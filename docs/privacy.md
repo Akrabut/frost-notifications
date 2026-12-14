@@ -13,6 +13,7 @@ Frost runtime state lives inside the configured Peon directory unless a diagnost
 | `.label-parts/` | The stock Peon path writes platform, project, chat labels, and validated links here. It prunes files older than two days. Frost's desktop dispatcher receives labels directly for each event. |
 | `.frost-delivery/queue.sqlite` | Pending delivery records, completion identities, timing state, pending input turn IDs, and up to twenty shown-history labels, timestamps, statuses, and links. Pending Codex records may temporarily include their rollout path until timing is resolved. |
 | `.frost-delivery/recent.json` | The most recently opened history window's snapshot. |
+| `.frost-delivery/*.meta.json` and `*.ack.json` | Temporary display details and acknowledgements for a delivery attempt. These can include labels, a chat link, elapsed time, and pattern and tint names. The worker removes the files after a successful display. Notification history excludes the artwork choices. |
 | `.frost-slots/` | Empty per-display/corner lock files. Do not remove while banners are visible. |
 | Installation backups and ledgers | Previous hook commands/configuration and resolved installation paths, used for ownership-aware rollback. |
 

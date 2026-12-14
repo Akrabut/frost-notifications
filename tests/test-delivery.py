@@ -36,7 +36,7 @@ if mode == 'slow':time.sleep(.5)
 if mode != 'missing':
     token = os.environ['PEON_FROST_ATTEMPT'] if mode != 'stale' else 'old-attempt'
     ack = {'attempt':token, 'pid':os.getpid(), 'shown_at':time.time(), 'display':1,
-           'slot':0, 'visible':True, 'alpha':1}
+           'slot':0, 'visible':True, 'alpha':1, 'pattern':'orbit', 'tint':'twilight'}
     Path(os.environ['PEON_FROST_ACK_PATH']).write_text(json.dumps(ack))
 time.sleep(.05)
 '''
@@ -579,6 +579,24 @@ class DeliveryTests(unittest.TestCase):
         first=json.loads((self.root/'renders.jsonl').read_text().splitlines()[0])
         self.assertEqual(first['args'][4],'13')
         self.assertEqual(self.delivery.history()[0]['status'],'permission')
+
+    def test_only_shown_styles_guide_the_next_banner_in_the_same_worker(self):
+        self.admit()
+        (self.root/'render-mode').write_text('stale')
+        self.assertFalse(self.render())
+        (self.root/'render-mode').write_text('shown')
+        self.ready()
+        self.assertTrue(self.render())
+        for i in range(5):
+            self.admit(self.event(sid='codex-other-' + str(i)))
+            self.assertTrue(self.render())
+        rendered = [json.loads(s)['metadata'] for s in (self.root/'renders.jsonl').read_text().splitlines()]
+        self.assertNotIn('recent_styles', rendered[0])
+        self.assertNotIn('recent_styles', rendered[1])
+        self.assertEqual(rendered[2]['recent_styles'], {'pattern':['orbit'], 'tint':['twilight']})
+        self.assertEqual(rendered[-1]['recent_styles'], {'pattern':['orbit'] * 4, 'tint':['twilight'] * 4})
+        self.assertNotIn('recent_styles', json.dumps(self.delivery.history()))
+        self.assertNotIn('twilight', json.dumps(self.delivery.history()))
 
     def test_overflow_retains_job_until_later_display(self):
         self.admit()

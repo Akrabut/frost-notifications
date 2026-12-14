@@ -2,14 +2,14 @@
 
 Native macOS notification banners for **Codex and Claude**, built on [peon-ping](https://github.com/PeonPing/peon-ping).
 
-Readable chat titles, quiet glass, subtle doodles, and a little color. Parallel chats can each notify—even while their app is focused.
+See which chat finished or needs your attention, even when its app is in focus. Frost pairs readable titles with illustrated glass that follows the system appearance.
 
-| Dark | Light |
+| Orbit · Twilight (dark) | Garden · Aurora (light) |
 | --- | --- |
-| ![Codex banner with a synthetic chat title](docs/images/dark.png) | ![Claude banner with a synthetic chat title](docs/images/light.png) |
+| ![Codex completion with a ringed planet and elapsed time](docs/images/dark.png) | ![Claude question with a flower on mint and lilac glass](docs/images/light.png) |
 
 - Aligned app icon and name, project context, and a chat title that wraps to two lines. Hover over a shortened title to see the full available label.
-- System light/dark appearance, random color tints, and doodles, contours, or grain.
+- Six illustrated backgrounds, two subtle textures, and 13 random color choices in each appearance. Large drawings give way to long titles.
 - Short entrance and exit animations, a status-colored countdown, and a bounded hover pause.
 - Elapsed time in the header when available. Approvals can show a short action such as **Run a command** without exposing the command or its arguments.
 - Click to open the matching chat when a local mapping exists, otherwise focus its app.
@@ -76,18 +76,34 @@ Those environment overrides must also reach the desktop app's hook processes. Ex
 
 ## Appearance and lifetime
 
-Edit `frost.json` inside Peon's directory. This example matches the larger, doodled previews:
+| Studio · Sunset | Prism · Iris |
+| --- | --- |
+| ![Headphones and musical notes on warm glass](docs/images/studio.png) | ![Two-line approval on faceted lilac glass](docs/images/prism.png) |
+| **Waves · Reef** | **Doodles · Sorbet** |
+| ![A two-line approval against teal and blue curves](docs/images/waves.png) | ![Chat bubbles and stars on peach and pink glass](docs/images/doodles.png) |
+
+For the illustrated rotation above, merge these settings into `frost.json` inside Peon's directory. Keep your other keys, including `delivery_enabled` if you use shared delivery.
 
 ```json
 {
   "scale": 1.1,
   "tint": "random",
   "appearance": "system",
-  "pattern": "doodles"
+  "pattern": "illustrated"
 }
 ```
 
-`scale: 1` is a nominal 440×128 pt card; large scales shrink when needed to fit five slots. Patterns: `doodles`, `contours`, `grain`, `random`, or `none`. Appearance: `system`, `light`, or `dark`. Tint: `random`, `session`, `none`, or a named shade (`ocean`, `plum`, `forest`, `ember`, and others). Optional `margin` and `edge_anchor: "visible"` adjust placement.
+| Setting | Choices |
+| --- | --- |
+| `pattern` | `illustrated` rotates through `orbit`, `garden`, `studio`, `prism`, `waves`, and `doodles`. The default `random` also includes `contours` and `grain`. Choose a single name to keep it, or `none` to hide the artwork. |
+| `tint` | `random` picks a color per banner. `session` keeps each chat's original stable shade. Use `none` for untinted glass or pick a name below. |
+| Two-tone tints | `aurora`, `sorbet`, `citrus`, `twilight`, `sunset`, `reef`, `iris`, and `lagoon` each have dark and light versions. |
+| Single tints | Dark mode supports `slate`, `plum`, `forest`, `ocean`, `ember`, and `graphite`. Light mode supports `mist`, `lilac`, `sage`, `sand`, `rose`, and `pearl`. Random selection skips the neutral graphite and pearl. |
+| `appearance` | `system`, `light`, or `dark`. |
+
+Shared delivery skips the four most recently shown patterns and tints when picking at random. This gives five consecutive cards in a burst distinct backgrounds. Fixed names stay fixed. Reduce Transparency and Increase Contrast use a plain surface.
+
+At scale 1 a card measures 440×128 pt. Large scales shrink as needed to fit five slots. Optional `margin` and `edge_anchor: "visible"` adjust placement.
 
 `PEON_FROST_SCALE`, `PEON_FROST_TINT`, `PEON_FROST_PATTERN`, `PEON_FROST_APPEARANCE`, `PEON_FROST_MARGIN`, and `PEON_FROST_EDGE_ANCHOR` override those preferences for a process.
 

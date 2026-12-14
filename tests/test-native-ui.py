@@ -42,6 +42,8 @@ PROBE = r"""
     headlineFont: titleFont.pointSize, isDark: isDark, panelKey: !!win.isKeyWindow,
     appActive: !!$.NSApp.isActive, neutralAlpha: neutralFill.alphaComponent,
     pattern: typeof patternName === 'undefined' ? null : patternName, tint: tintName,
+    artwork: !!illustration && illustration.some(function(path) { return path.elementCount > 0; }),
+    feature: feature,
     reduceTransparency: typeof reduceTransparency === 'undefined' ? false : reduceTransparency,
     increaseContrast: typeof increaseContrast === 'undefined' ? false : increaseContrast,
     reduceMotion: typeof reduceMotion === 'undefined' ? false : reduceMotion,
@@ -106,16 +108,16 @@ CASES = [
     ('claude-light', 'Claude', 'light', 'grain', TITLE, None),
     ('claude-dark', 'Claude', 'dark', 'doodles', TITLE, None),
     ('word-emoji', 'Codex', 'dark', 'grain', 'Antidisestablishmentarianism' * 4 + ' 👩🏽‍💻✨', None),
-    ('short-title', 'Codex', 'dark', 'doodles', 'Check audio sync', None),
-    ('cjk-title', 'Claude', 'dark', 'doodles', '最新のプロジェクトの字幕を確認して正しいタイミングで配置する', None),
+    ('short-title', 'Codex', 'dark', 'studio', 'Check audio sync', None),
+    ('cjk-title', 'Claude', 'dark', 'garden', '最新のプロジェクトの字幕を確認して正しいタイミングで配置する', None),
     ('missing-metadata', None, 'light', 'none', '', None),
-    ('reduce-transparency', 'Codex', 'dark', 'contours', TITLE, 'ReduceTransparency'),
-    ('increase-contrast', 'Claude', 'light', 'doodles', TITLE, 'IncreaseContrast'),
-    ('random-dark', 'Codex', 'dark', 'doodles', TITLE, None),
-    ('random-light', 'Codex', 'light', 'doodles', TITLE, None),
+    ('reduce-transparency', 'Codex', 'dark', 'studio', TITLE, 'ReduceTransparency'),
+    ('increase-contrast', 'Claude', 'light', 'illustrated', TITLE, 'IncreaseContrast'),
+    ('random-dark', 'Codex', 'dark', 'waves', TITLE, None),
+    ('random-light', 'Codex', 'light', 'prism', TITLE, None),
     ('repeated-completion', 'Codex', 'dark', 'none', TITLE, None),
-    ('duration-codex', 'Codex', 'dark', 'doodles', TITLE, None),
-    ('duration-claude', 'Claude', 'light', 'doodles', TITLE, None),
+    ('duration-codex', 'Codex', 'dark', 'orbit', TITLE, None),
+    ('duration-claude', 'Claude', 'light', 'garden', 'Check the updated captions', None),
     ('question', 'Claude', 'dark', 'doodles', TITLE, None),
     ('rate-limit', 'Claude', 'dark', 'doodles', TITLE, None),
     ('output-limit', 'Claude', 'light', 'doodles', TITLE, None),
@@ -149,12 +151,17 @@ class NativeUI(unittest.TestCase):
             root=Path(temporary)
             (root/'.label-parts').mkdir()
             (root/'.label-parts/codex-owned.json').write_text('{"platform":"Codex","chat":"Later sidecar title"}')
-            (root/'frozen.json').write_text('{"platform":"Codex","chat":"Frozen accepted title","project":"Fixture"}')
+            (root/'frozen.json').write_text(json.dumps(dict(platform='Codex', chat='Frozen accepted title',
+                project='Fixture', recent_styles={'pattern':['doodles', 'orbit', 'garden', 'studio'],
+                                                   'tint':['slate', 'plum', 'forest', 'ocean']})))
+            (root/'frost.json').write_text('{"appearance":"dark","tint":"random","pattern":"illustrated"}')
             marker='  $.NSApp.run;'
             renderer=root/'renderer.js'
             probe="\n  $(JSON.stringify({title:titleText,key:!!win.isKeyWindow,active:!!$.NSApp.isActive})).writeToFileAtomicallyEncodingError($(envStr('FROST_OWNED_REPORT')),true,4,null);\n"
-            renderer.write_text(SOURCE_TEXT.replace(marker,probe+marker))
-            env=dict(os.environ,PEON_DIR=str(root),PEON_SESSION_ID='codex-owned',
+            # Roll zero would repeat both values without the worker's prior style.
+            source = SOURCE_TEXT.replace('\n', '\nMath.random = function() { return 0; };\n', 1)
+            renderer.write_text(source.replace(marker,probe+marker))
+            env=dict({k:v for k,v in os.environ.items() if not k.startswith('PEON_')},PEON_DIR=str(root),PEON_SESSION_ID='codex-owned',
                      PEON_FROST_METADATA=str(root/'frozen.json'),PEON_FROST_ACK_PATH=str(root/'ack.json'),
                      PEON_FROST_ATTEMPT='fixture-token',FROST_OWNED_REPORT=str(root/'report.json'))
             started=time.time()
@@ -167,6 +174,7 @@ class NativeUI(unittest.TestCase):
             self.assertTrue((root/'ack.json').exists(),'native renderer must acknowledge actual display')
             ack=json.loads((root/'ack.json').read_text())
             self.assertEqual(ack['attempt'],'fixture-token')
+            self.assertEqual((ack['pattern'], ack['tint']), ('waves', 'ember'))
             self.assertEqual(ack['pid'],child.pid)
             self.assertTrue(ack['visible'])
             self.assertGreater(ack['alpha'],0)
@@ -181,7 +189,7 @@ class NativeUI(unittest.TestCase):
             for directory in ['.label-parts', '.frost-slots']:
                 (root / directory).mkdir()
             session = '00000000-0000-4000-8000-000000000001'
-            (root / 'frost.json').write_text(json.dumps({'appearance': appearance, 'pattern': pattern, 'tint': 'none'}))
+            (root / 'frost.json').write_text(json.dumps({'appearance': appearance, 'pattern': pattern, 'tint': 'aurora'}))
             if platform:
                 metadata = {'platform': platform, 'project': 'Example workspace with a long descriptive project name', 'chat': title}
                 if name.startswith('duration-'):
@@ -505,6 +513,13 @@ class NativeUI(unittest.TestCase):
                         self.assertFalse(overlap_x > .5 and overlap_y > .5, (a['text'], b['text']))
             with self.subTest(case=name, check='patterns-and-accessibility'):
                 self.assertEqual(result['pattern'], 'none' if accessibility else pattern)
+                self.assertEqual(result['artwork'], result['pattern'] in ('doodles', 'orbit', 'studio', 'garden', 'waves', 'prism'))
+                if accessibility:
+                    self.assertEqual(result['tint'], '')
+                if name in ('short-title', 'duration-claude'):
+                    self.assertTrue(result['feature'])
+                if title == TITLE:
+                    self.assertFalse(result['feature'], 'a drawing must yield to the longer title line')
             if name in ('rate-limit', 'output-limit'):
                 expected = 'Rate limit reached' if name == 'rate-limit' else 'Response length limit'
                 self.assertIn(expected, status['text'])

@@ -13,7 +13,7 @@
 // env: PEON_SESSION_ID, PEON_DIR, PEON_CLICK_COMMAND, __CFBundleIdentifier
 //      PEON_FROST_SCALE=1.2         scale everything
 //      PEON_FROST_TINT=random|session|none|<name>   background wash (default random)
-//      PEON_FROST_PATTERN=random|doodles|contours|grain|none  faint stationary texture
+//      PEON_FROST_PATTERN=random|illustrated|doodles|orbit|garden|studio|waves|prism|contours|grain|none
 //      PEON_FROST_APPEARANCE=light|dark     force appearance (default: system)
 //      PEON_FROST_EDGE_ANCHOR=screen|visible   physical edge or usable desktop
 //      PEON_FROST_MARGIN=8          edge inset in points, independent of scale
@@ -169,12 +169,179 @@ function frostDurationLabel(seconds) {
   return 'Took ' + rest + 's';
 }
 
-function frostPatternChoice(choice, randomValue) {
-  var names = ['doodles', 'contours', 'grain'];
-  if (choice === 'none' || names.indexOf(choice) >= 0) return choice;
+var FROST_MOTIFS = ['doodles', 'orbit', 'garden', 'studio'];
+var FROST_ILLUSTRATIONS = FROST_MOTIFS.concat(['waves', 'prism']);
+// The first color lights the upper right. The optional second color is a
+// softer reflection from the opposite corner. Paired names work in both modes.
+var FROST_TINTS = {
+  dark: {
+    slate: [0x39588d], plum: [0x70378b], forest: [0x186a4e], ocean: [0x14648b], ember: [0x8f4725], graphite: [0x2d2f37],
+    aurora: [0x007974, 0x5534ae], sorbet: [0xa02c6b, 0x994923], citrus: [0x766513, 0x086553],
+    twilight: [0x563bbd, 0x005993], sunset: [0xad4628, 0x76205b],
+    reef: [0x0467be, 0x057760], iris: [0x8736a6, 0x334fb2], lagoon: [0x15705a, 0x214591]
+  },
+  light: {
+    mist: [0x99d1f7], lilac: [0xccadf5], sage: [0x99dbba], sand: [0xfad485], rose: [0xfcb8c2], pearl: [0xedf0f7],
+    aurora: [0x69dfd3, 0xb9adff], sorbet: [0xfc89b7, 0xffbf81], citrus: [0xead75c, 0x80dcb3],
+    twilight: [0xa89afa, 0x7ac5fd], sunset: [0xff975b, 0xe991be],
+    reef: [0x64baff, 0x63e4be], iris: [0xea94f2, 0x94aafa], lagoon: [0x67d69c, 0x8ac8ff]
+  }
+};
+
+function frostPick(names, randomValue, recent) {
+  var pool = Array.isArray(recent) ? names.filter(function(name) { return recent.indexOf(name) < 0; }) : names;
+  if (!pool.length) pool = names;
   var value = Number(randomValue);
   if (!isFinite(value)) value = 0;
-  return names[Math.min(2, Math.floor(Math.max(0, value) * 3))];
+  return pool[Math.min(pool.length - 1, Math.floor(Math.max(0, value) * pool.length))];
+}
+
+function frostPatternChoice(choice, randomValue, recent) {
+  var patterns = FROST_ILLUSTRATIONS.concat(['contours', 'grain']);
+  if (choice === 'none' || patterns.indexOf(choice) >= 0) return choice;
+  return frostPick(choice === 'illustrated' ? FROST_ILLUSTRATIONS : patterns, randomValue, recent);
+}
+
+function frostTintChoice(dark, choice, seed, randomValue, recent) {
+  if (choice === 'none') return '';
+  var names = Object.keys(dark ? FROST_TINTS.dark : FROST_TINTS.light);
+  if (names.indexOf(choice) >= 0) return choice;
+  if (choice === 'session') {
+    // Preserve existing chat colors when the random palette grows.
+    var legacy = dark ? ['slate', 'plum', 'forest', 'ocean', 'ember', 'graphite']
+                      : ['mist', 'lilac', 'sage', 'sand', 'rose', 'pearl'];
+    var hash = 0;
+    for (var i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+    return legacy[hash % legacy.length];
+  }
+  return frostPick(names.filter(function(name) { return name !== 'graphite' && name !== 'pearl'; }),
+    randomValue, recent);
+}
+
+// Draw each small illustration once in local coordinates, then place copies
+// across the glass. Nothing is generated on the animation timer.
+function frostMotifs(family) {
+  var shapes = [], p;
+  function begin() { p = $.NSBezierPath.bezierPath; shapes.push(p); }
+  function move(x,y) { p.moveToPoint($.NSMakePoint(x,y)); }
+  function line(x,y) { p.lineToPoint($.NSMakePoint(x,y)); }
+  function curve(x1,y1,x2,y2,x,y) {
+    p.curveToPointControlPoint1ControlPoint2($.NSMakePoint(x,y), $.NSMakePoint(x1,y1), $.NSMakePoint(x2,y2));
+  }
+  function oval(x,y,rx,ry) { p.appendBezierPathWithOvalInRect($.NSMakeRect(x-rx,y-ry,rx*2,ry*2)); }
+  function sparkle() {
+    move(0,8); line(2,2); line(8,0); line(2,-2); line(0,-8); line(-2,-2); line(-8,0); line(-2,2); p.closePath;
+  }
+  if (family === 'orbit') {
+    begin(); oval(0,0,6,6); oval(0,0,10,2.3);
+    begin(); sparkle();
+    begin(); move(3,7); curve(-10,8,-10,-10,5,-6); curve(-1,-5,-3,3,3,7); p.closePath;
+    move(5,2); line(9,2); move(7,0); line(7,4);
+    begin(); oval(-8,-3,1.5,1.5); oval(-1,5,1.5,1.5); oval(7,1,1.5,1.5);
+    move(-7,-2); line(-2,4); move(.5,4.3); line(5.5,1.7);
+  } else if (family === 'garden') {
+    begin(); move(-6,-6); curve(-10,5,-1,5,7,8); curve(7,-2,5,-8,-6,-6); p.closePath;
+    move(-8,-8); line(3,4); move(-2,-2); line(-2,2);
+    begin(); oval(0,0,1.8,1.8);
+    for (var i = 0; i < 6; i++) {
+      var a = Math.PI*i/3, x = Math.cos(a), y = Math.sin(a);
+      move(2*x+1.4*y,2*y-1.4*x);
+      curve(10*x+5*y,10*y-5*x,10*x-5*y,10*y+5*x,2*x-1.4*y,2*y+1.4*x);
+    }
+    begin(); move(-3,-8); curve(-1,-4,0,0,1,6);
+    move(0,-1); curve(-5,-1,-7,3,-8,6); curve(-2,6,0,3,0,-1);
+    move(-1,-4); curve(3,-4,8,-2,8,3); curve(2,3,0,1,-1,-4);
+    begin(); move(-6,1); curve(-4,8,3,8,6,2); curve(8,-3,2,-8,-3,-5);
+    curve(-8,-2,-3,5,1,2); curve(4,0,1,-3,-1,-1);
+  } else if (family === 'studio') {
+    begin(); oval(-6,-5,3,2.3); oval(4,-3,3,2.3);
+    move(-3,-5); line(-3,5); line(7,8); line(7,-3); move(-3,2); line(7,5);
+    begin(); oval(0,0,7.5,7.5); oval(0,0,2,2);
+    move(-5,1); curve(-5,3,-3,5,-1,5); move(5,-1); curve(5,-3,3,-5,1,-5);
+    begin(); move(-7,-4); line(-7,0); curve(-7,10,7,10,7,0); line(7,-4);
+    [-7,3].forEach(function(x) {
+      p.appendBezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(x,-6,4,7),1.8,1.8);
+    });
+    begin(); [1,4,7,3,5,2].forEach(function(h,i) { move(i*3-7.5,-h); line(i*3-7.5,h); });
+  } else {
+    begin(); oval(0,0,7,4); oval(1,0,4,7);
+    begin(); sparkle();
+    begin(); p.appendBezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(-8,-4,16,10),3,3);
+    move(-3,-4); line(-4,-8); line(1,-4);
+    begin(); move(-10,0); curve(-7,7,-3,-7,0,0); curve(3,7,7,-7,10,0);
+  }
+  return shapes;
+}
+
+function frostIllustration(family, scale, variant, feature) {
+  var shapes = frostMotifs(family);
+  var layers = [$.NSBezierPath.bezierPath, $.NSBezierPath.bezierPath, $.NSBezierPath.bezierPath];
+  function place(shape, tier, x, y, size, degrees) {
+    var transform = $.NSAffineTransform.transform;
+    transform.translateXByYBy(x*scale, y*scale);
+    transform.rotateByDegrees(degrees);
+    transform.scaleBy(size*scale);
+    layers[tier].appendBezierPath(transform.transformBezierPath(shapes[shape]));
+  }
+  if (feature) {
+    var focus = family === 'orbit' ? 0 : family === 'garden' ? 1 : 2;
+    place(focus, 2, 380, 63, 3.1, family === 'orbit' ? 22 : -12);
+    place((focus+1)%4, 1, 415, 77, 1.05, -5);
+    place((focus+3)%4, 2, 345, 51, 0.91, 17);
+  }
+  // Irregular spacing and a softer center keep both lines of a long title legible.
+  var positions = [[20,115],[77,92],[127,117],[166,85],[213,108],[258,91],[307,116],
+    [352,82],[395,111],[425,73],[18,49],[65,27],[105,64],[151,43],[191,67],
+    [228,22],[275,53],[319,31],[362,60],[410,37],[44,84],[84,120],[115,89],
+    [148,103],[188,121],[234,78],[283,108],[327,95],[372,121],[421,120],
+    [37,18],[75,56],[115,27],[151,16],[180,44],[221,56],[262,14],[307,68],
+    [346,18],[386,26]];
+  positions.forEach(function(pos, i) {
+    var x = pos[0], y = pos[1], edge = Math.min(x, 440-x, y, 128-y);
+    var layer = edge < 14 ? 2 : edge < 35 ? 1 : 0;
+    if ((y > 86 && y < 111) || (y > 12 && y < 30)) layer = 0;
+    if (feature && x >= 335 && y > 31 && y < 94) return;
+    var j = i + variant;
+    place(j % shapes.length, layer, x, y, 0.81 + (j*7 % 5)*0.1, (j*37 % 49) - 24);
+  });
+  return layers;
+}
+
+function frostGeometryPattern(family, scale, variant) {
+  // Coordinates are in the unscaled 440 x 128 card. Paths deliberately
+  // continue past the edges and are clipped by the same rounded outline.
+  var layers = [$.NSBezierPath.bezierPath, $.NSBezierPath.bezierPath, $.NSBezierPath.bezierPath];
+  function point(x,y) { return $.NSMakePoint(x*scale, y*scale); }
+  if (family === 'waves') {
+    for (var i = 0; i < 14; i++) {
+      var y = i*5 + variant*4, wave = layers[i % 4 === 0 ? 1 : 0];
+      wave.moveToPoint(point(-12,12+y));
+      wave.curveToPointControlPoint1ControlPoint2(point(216,y-18), point(92,y+98), point(154,y-101));
+      wave.curveToPointControlPoint1ControlPoint2(point(460,128+y*.2), point(290,y+76), point(360,y-42));
+    }
+  } else {
+    // Interlocking kites with a soft highlight on alternating faces.
+    for (var col = -1; col < 9; col++) {
+      var x = col*62 + variant*12;
+      for (var row = -1; row < 3; row++) {
+        var base = row*60 + (col % 2 ? 30 : 0), facet = layers[0];
+        facet.moveToPoint(point(x,base));
+        facet.lineToPoint(point(x+18,base+35));
+        facet.lineToPoint(point(x,base+60));
+        facet.lineToPoint(point(x+62,base+30));
+        facet.lineToPoint(point(x,base));
+        if ((col+row+variant) % 3 !== 0) {
+          layers[1].moveToPoint(point(x+18,base+35));
+          layers[1].lineToPoint(point(x+62,base+30));
+          layers[2].moveToPoint(point(x+18,base+35));
+          layers[2].lineToPoint(point(x+62,base+30));
+          layers[2].lineToPoint(point(x,base + ((col+variant) % 2 ? 60 : 0)));
+          layers[2].closePath;
+        }
+      }
+    }
+  }
+  return layers;
 }
 
 function frostCountdownTick(state, now, hovered) {
@@ -244,7 +411,7 @@ function run(argv) {
   var m = message.match(/^\((\d+)\)\s+(.*)$/);
   if (m) { count = parseInt(m[1], 10) || 1; message = m[2]; }
 
-  var platform = '', project = '', chat = '', clickURL = '', durationSeconds;
+  var platform = '', project = '', chat = '', clickURL = '', durationSeconds, recentStyles = {};
   if (sessionId) {
     try {
       var path = envStr('PEON_FROST_METADATA') || peonDir + '/.label-parts/' + sessionId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) + '.json';
@@ -254,6 +421,7 @@ function run(argv) {
         platform = String(j.platform || ''); project = String(j.project || ''); chat = String(j.chat || '');
         clickURL = frostChatURL(platform, sessionId, j.click_url);
         durationSeconds = j.duration_seconds;
+        recentStyles = j.recent_styles || {};
       }
     } catch (e) {}
   }
@@ -367,7 +535,7 @@ function run(argv) {
   try { reduceMotion = !!$.NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; } catch (e) {}
   var plainSurface = reduceTransparency || increaseContrast;
   var patternName = plainSurface ? 'none' : frostPatternChoice(
-    setting('PEON_FROST_PATTERN', 'pattern', 'random'), Math.random());
+    setting('PEON_FROST_PATTERN', 'pattern', 'random'), Math.random(), recentStyles.pattern);
   if (!(cfg.accents && cfg.accents[platform])) {
     try {
       var systemAccent = $.NSColor.controlAccentColor.colorUsingColorSpace($.NSColorSpace.sRGBColorSpace);
@@ -375,31 +543,12 @@ function run(argv) {
     } catch (e) {}
   }
 
-  // Tint: a translucent wash over the vibrancy so consecutive banners vary while
-  // staying within the system appearance (dark washes in dark mode, light in light).
-  var TINTS = {
-    dark:  { slate: [0.224, 0.344, 0.552], plum: [0.44, 0.216, 0.544], forest: [0.096, 0.416, 0.304],
-             ocean: [0.08, 0.392, 0.544], ember: [0.56, 0.28, 0.144], graphite: [0.176, 0.184, 0.216] },
-    light: { mist: [0.60, 0.82, 0.97], lilac: [0.80, 0.68, 0.96], sage: [0.60, 0.86, 0.73],
-             sand: [0.98, 0.83, 0.52], rose: [0.99, 0.72, 0.76], pearl: [0.93, 0.94, 0.97] }
-  };
-  var tintPalette = isDark ? TINTS.dark : TINTS.light;
-  var tintChoice = setting('PEON_FROST_TINT', 'tint', 'random');   // <name> | random | session | none
-  var tintName = '';
-  if (tintChoice !== 'none') {
-    if (tintPalette[tintChoice]) tintName = tintChoice;
-    else {
-      var names = Object.keys(tintPalette);
-      if (tintChoice !== 'session') names = names.filter(function(name) { return name !== 'graphite' && name !== 'pearl'; });
-      var tintIndex = Math.floor(Math.random() * names.length);
-      if (tintChoice === 'session') {
-        var tintSeed = sessionId || platform + ':' + project, tintHash = 0;
-        for (var ti = 0; ti < tintSeed.length; ti++) tintHash = (tintHash * 31 + tintSeed.charCodeAt(ti)) >>> 0;
-        tintIndex = tintHash % names.length;
-      }
-      tintName = names[tintIndex];
-    }
-  }
+  var tintPalette = isDark ? FROST_TINTS.dark : FROST_TINTS.light;
+  var tintName = plainSurface ? '' : frostTintChoice(isDark, setting('PEON_FROST_TINT', 'tint', 'random'),
+    sessionId || platform + ':' + project, Math.random(), recentStyles.tint);
+  var colors = (tintPalette[tintName] || []).map(function(rgb) {
+    return [(rgb >> 16) / 255, ((rgb >> 8) & 255) / 255, (rgb & 255) / 255];
+  });
 
   function rgba(r, g, b, a) { return $.NSColor.colorWithSRGBRedGreenBlueAlpha(r, g, b, a); }
   // CoreGraphics colors for CALayer properties. Never hand a layer the CGColor of
@@ -445,12 +594,12 @@ function run(argv) {
   // Text, icons, and controls stay fully opaque on the separate card view.
   var neutralFill = isDark ? rgba(0.085, 0.095, 0.135, plainSurface ? 1 : 0.74)
     : rgba(0.978, 0.985, 1, plainSurface ? 1 : 0.78);
-  var washGradient = null;
-  if (tintName && !plainSurface) {
-    var tc = tintPalette[tintName];
-    washGradient = $.NSGradient.alloc.initWithStartingColorEndingColor(
+  var gradients = colors.map(function(tc) {
+    return $.NSGradient.alloc.initWithStartingColorEndingColor(
       rgba(tc[0], tc[1], tc[2], isDark ? 0.54 : 0.40), rgba(tc[0], tc[1], tc[2], 0));
-  }
+  });
+  var variant = Math.floor(Math.random() * 4);
+  var illustration = null;  // Prepared once the available space beside the title is known.
   // Inherit drawRect: type encoding; explicit struct types mismatch on macOS 26.
   ObjC.registerSubclass({ name: 'FrostWash', superclass: 'NSView', methods: {
     'drawRect:': { implementation: function(_rect) {
@@ -458,76 +607,54 @@ function run(argv) {
       var path = $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius(this.bounds, radius, radius);
       path.addClip;
       neutralFill.setFill; path.fill;
-      if (washGradient) {
-        var center = $.NSMakePoint(cardW - 28 * S, cardH + 14 * S);
-        washGradient.drawFromCenterRadiusToCenterRadiusOptions(center, 0, center, 310 * S, 0);
+      if (gradients.length) {
+        var center = $.NSMakePoint(cardW - 12 * S, cardH * 0.62);
+        gradients[0].drawFromCenterRadiusToCenterRadiusOptions(center, 0, center, 310 * S, 0);
         center = $.NSMakePoint(8 * S, -42 * S);
-        washGradient.drawFromCenterRadiusToCenterRadiusOptions(center, 0, center, 168 * S, 0);
+        var reflection = gradients[1] || gradients[0];
+        reflection.drawFromCenterRadiusToCenterRadiusOptions(center, 0, center, (gradients[1] ? 255 : 168) * S, 0);
       }
       // Family is selected once above; redraws never reshuffle the decoration.
       if (patternName !== 'none') {
-        var ink = tintName ? tintPalette[tintName] : accent;
+        var ink = colors[0] || accent;
         var lift = isDark ? 0.55 : 0;
         var mix = isDark ? 0.45 : 0.65;
-        rgba(lift + ink[0]*mix, lift + ink[1]*mix, lift + ink[2]*mix, isDark ? 0.07 : 0.055).setStroke;
-        var texture = $.NSBezierPath.bezierPath;
-        texture.setLineWidth(0.85 * S);
-        if (patternName === 'doodles') {
-          // Stagger both axes so decoration covers the card instead of forming rows.
-          var motifs = [[20,115],[77,92],[127,117],[166,85],[213,108],[258,91],[307,116],
-            [352,82],[395,111],[425,73],[18,49],[65,27],[105,64],[151,43],[191,67],
-            [228,22],[275,53],[319,31],[362,60],[410,37],[44,84],[84,120],[115,89],
-            [148,103],[188,121],[234,78],[283,108],[327,95],[372,121],[421,120],
-            [37,18],[75,56],[115,27],[151,16],[180,44],[221,56],[262,14],[307,68],
-            [346,18],[386,26]];
-          for (var motif = 0; motif < motifs.length; motif++) {
-            var mx = motifs[motif][0]*S, my = motifs[motif][1]*S;
-            // Keep the dense arrangement, with stronger ink near the edge and
-            // a gentle fade through the text area rather than a wallpaper wash.
-            var edge = Math.max(0, 1 - Math.min(mx, cardW-mx, my, cardH-my)/(46*S));
-            rgba(lift + ink[0]*mix, lift + ink[1]*mix, lift + ink[2]*mix,
-              (isDark ? 0.026 : 0.022) + edge * (isDark ? 0.092 : 0.08)).setStroke;
-            texture = $.NSBezierPath.bezierPath;
-            texture.setLineWidth(0.85 * S);
-            if (motif % 4 === 0) {
-              texture.appendBezierPathWithOvalInRect($.NSMakeRect(mx-7*S, my-4*S, 14*S, 8*S));
-              texture.appendBezierPathWithOvalInRect($.NSMakeRect(mx-3*S, my-7*S, 8*S, 14*S));
-            } else if (motif % 4 === 1) {
-              var star = [[0,8],[2,2],[8,0],[2,-2],[0,-8],[-2,-2],[-8,0],[-2,2]];
-              texture.moveToPoint($.NSMakePoint(mx, my+8*S));
-              for (var point = 1; point < star.length; point++)
-                texture.lineToPoint($.NSMakePoint(mx+star[point][0]*S, my+star[point][1]*S));
-              texture.closePath;
-            } else if (motif % 4 === 2) {
-              texture.appendBezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(mx-8*S, my-4*S, 16*S, 10*S), 3*S, 3*S);
-              texture.moveToPoint($.NSMakePoint(mx-3*S, my-4*S));
-              texture.lineToPoint($.NSMakePoint(mx-4*S, my-8*S));
-              texture.lineToPoint($.NSMakePoint(mx+S, my-4*S));
-            } else {
-              texture.moveToPoint($.NSMakePoint(mx-10*S, my));
-              texture.curveToPointControlPoint1ControlPoint2($.NSMakePoint(mx, my),
-                $.NSMakePoint(mx-7*S, my+7*S), $.NSMakePoint(mx-3*S, my-7*S));
-              texture.curveToPointControlPoint1ControlPoint2($.NSMakePoint(mx+10*S, my),
-                $.NSMakePoint(mx+3*S, my+7*S), $.NSMakePoint(mx+7*S, my-7*S));
-            }
-            texture.stroke;
-          }
-        } else if (patternName === 'contours') {
-          for (var curve = 0; curve < 5; curve++) {
-            var offset = curve * 13*S;
-            texture.moveToPoint($.NSMakePoint(cardW - 210*S + offset, -8*S));
-            texture.curveToPointControlPoint1ControlPoint2($.NSMakePoint(cardW + 10*S, 105*S + offset),
-              $.NSMakePoint(cardW - 20*S, 10*S + offset), $.NSMakePoint(cardW - 110*S + offset, 76*S));
-          }
-        } else {
-          for (var speck = 0; speck < 48; speck++) {
-            var sx = (12 + (speck % 12)*36 + (Math.floor(speck/12)%2)*12)*S;
-            var sy = (8 + Math.floor(speck/12)*34)*S;
-            texture.moveToPoint($.NSMakePoint(sx, sy));
-            texture.lineToPoint($.NSMakePoint(sx + 2*S, sy + 2*S));
-          }
+        function inkColor(alpha) {
+          return rgba(lift + ink[0]*mix, lift + ink[1]*mix, lift + ink[2]*mix, alpha);
         }
-        if (patternName !== 'doodles') texture.stroke;
+        function stroke(texture, alpha) {
+          inkColor(alpha).setStroke;
+          texture.setLineWidth(0.9 * S);
+          texture.setLineCapStyle(1); texture.setLineJoinStyle(1);
+          texture.stroke;
+        }
+        if (illustration) {
+          var opacity = isDark ? [0.038,0.086,0.20] : [0.033,0.078,0.17];
+          stroke(illustration[0], opacity[0]);
+          stroke(illustration[1], opacity[1]);
+          if (patternName === 'prism') {
+            inkColor(0.043).setFill;
+            illustration[2].fill;
+          } else stroke(illustration[2], opacity[2]);
+        } else {
+          var texture = $.NSBezierPath.bezierPath;
+          if (patternName === 'contours') {
+            for (var curve = 0; curve < 5; curve++) {
+              var offset = curve * 13*S;
+              texture.moveToPoint($.NSMakePoint(cardW - 210*S + offset, -8*S));
+              texture.curveToPointControlPoint1ControlPoint2($.NSMakePoint(cardW + 10*S, 105*S + offset),
+                $.NSMakePoint(cardW - 20*S, 10*S + offset), $.NSMakePoint(cardW - 110*S + offset, 76*S));
+            }
+          } else {
+            for (var speck = 0; speck < 48; speck++) {
+              var sx = (12 + (speck % 12)*36 + (Math.floor(speck/12)%2)*12)*S;
+              var sy = (8 + Math.floor(speck/12)*34)*S;
+              texture.moveToPoint($.NSMakePoint(sx, sy));
+              texture.lineToPoint($.NSMakePoint(sx + 2*S, sy + 2*S));
+            }
+          }
+          stroke(texture, isDark ? 0.07 : 0.055);
+        }
       }
       $.NSGraphicsContext.restoreGraphicsState;
     }}
@@ -563,7 +690,7 @@ function run(argv) {
   var labelColor = $.NSColor.labelColor;
   // Resolve supporting colors from the panel theme; dynamic color copies can
   // resolve against the host app's appearance before the view is attached.
-  var secondary = increaseContrast ? labelColor : isDark ? rgba(0.73, 0.75, 0.79, 1) : rgba(0.33, 0.36, 0.41, 1);
+  var secondary = increaseContrast ? labelColor : isDark ? rgba(0.79, 0.81, 0.85, 1) : rgba(0.285, 0.31, 0.36, 1);
   var tertiary = increaseContrast ? labelColor : isDark ? rgba(0.65, 0.68, 0.73, 1) : rgba(0.38, 0.41, 0.46, 1);
   var innerW = cardW - pad * 2;
 
@@ -630,6 +757,15 @@ function run(argv) {
   var eventHeadline = !chat && !project && titleText === st.text;
   if (eventHeadline) chipText = 'Chat details unavailable';
   var titleLines = frostTitleLines(titleText, innerW, function(value) { return measure(value, titleFont); });
+  // Measure both lines at their full width before adding a large drawing.
+  var feature = false;
+  if (FROST_MOTIFS.indexOf(patternName) >= 0) {
+    var longest = Math.max.apply(null, titleLines.map(function(line) { return measure(line, titleFont); }));
+    feature = patternName !== 'doodles' && innerW - longest >= 100 * S;
+    illustration = frostIllustration(patternName, S, variant, feature);
+  } else if (patternName === 'waves' || patternName === 'prism') {
+    illustration = frostGeometryPattern(patternName, S, variant);
+  }
   var lineH = 23 * S, titleTop = cardH - pad - 27 * S;
   if (titleLines.length === 1) titleTop -= lineH / 2;
   for (var li = 0; li < titleLines.length; li++) {
@@ -644,9 +780,9 @@ function run(argv) {
   var hintW = measure(hint, hintFont) + 4 * S;
   card.addSubview(label(hint, cardW - pad - hintW, footY, hintW, 16 * S, hintFont, secondary, 'right'));
   var statusColor = secondary;
-  if (st.tone === 'green') statusColor = isDark ? rgba(0.54, 0.88, 0.74, 1) : rgba(0.045, 0.425, 0.30, 1);
-  else if (st.tone === 'amber') statusColor = isDark ? rgba(1, 0.79, 0.48, 1) : rgba(0.54, 0.32, 0.04, 1);
-  else if (st.tone === 'red') statusColor = isDark ? rgba(0.96, 0.62, 0.60, 1) : rgba(0.70, 0.20, 0.18, 1);
+  if (st.tone === 'green') statusColor = isDark ? rgba(0.54, 0.88, 0.74, 1) : rgba(0.035, 0.38, 0.27, 1);
+  else if (st.tone === 'amber') statusColor = isDark ? rgba(1, 0.79, 0.48, 1) : rgba(0.49, 0.284, 0.025, 1);
+  else if (st.tone === 'red') statusColor = isDark ? rgba(0.99, 0.69, 0.65, 1) : rgba(0.635, 0.145, 0.128, 1);
   // A CALayer keeps a fixed CGColor; resolve high contrast against this panel.
   if (increaseContrast) statusColor = isDark ? rgba(1, 1, 1, 1) : rgba(0, 0, 0, 1);
   var statusX = pad;
@@ -716,7 +852,7 @@ function run(argv) {
     if (!path || !attempt) return false;
     var ack = {attempt: attempt, pid: $.NSProcessInfo.processInfo.processIdentifier,
       shown_at: Date.now() / 1000, display: displayId, slot: displaySlot,
-      visible: true, alpha: win.alphaValue};
+      visible: true, alpha: win.alphaValue, pattern: patternName, tint: tintName};
     shownAcknowledged = !!$(JSON.stringify(ack)).writeToFileAtomicallyEncodingError($(path), true, 4, null);
     return shownAcknowledged;
   }

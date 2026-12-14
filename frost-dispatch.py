@@ -131,6 +131,7 @@ class Delivery:
         self.players=[]
         self.visible = {}
         self.next_visible_check = 0
+        self.recent_styles = {}
         with self.database() as db:
             db.executescript('''
               CREATE TABLE IF NOT EXISTS jobs (
@@ -571,6 +572,11 @@ class Delivery:
         sound = self.acknowledge(job, ack)
         if sound is None:
             return False
+        # With five slots, skipping four recent choices gives a fresh burst
+        # five distinct looks. These names never enter the history database.
+        for key in ('pattern', 'tint'):
+            if isinstance(ack.get(key), str):
+                self.recent_styles[key] = (self.recent_styles.get(key, []) + [ack[key]])[-4:]
         self.clean_attempt(job['attempt'])
         if sound:
             try:
@@ -643,6 +649,8 @@ class Delivery:
                                   (json.dumps(record),job['id'],job['record'])).rowcount:return False
             job['record']=json.dumps(record)
         metadata={k:record[k] for k in ('platform','project','chat','click_url')}
+        if self.recent_styles:
+            metadata['recent_styles'] = self.recent_styles
         if record['kind']=='complete' and valid_duration(record.get('duration_seconds')):
             metadata['duration_seconds']=record['duration_seconds']
         atomic_json(meta_path,metadata)
