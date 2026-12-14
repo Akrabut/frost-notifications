@@ -69,6 +69,20 @@ class ClaudeHookTests(unittest.TestCase):
             "id": "cron-1", "cron": "*/5 * * * *", "prompt": "Check task"
         }]))
 
+    def test_routine_compaction_and_idle_do_not_reach_either_notification_path(self):
+        scripts = self.peon_dir / "scripts"
+        scripts.mkdir()
+        marker = self.root / "routed"
+        (scripts / "frost-dispatch.py").write_text(
+            "from pathlib import Path\nPath(" + repr(str(marker)) + ").touch()\nraise SystemExit(10)")
+        for name, fields in [("PreCompact", {"trigger": "auto"}), ("PreCompact", {"trigger": "manual"}),
+                             ("PostCompact", {}), ("Notification", {"notification_type": "idle_prompt"})]:
+            with self.subTest(name=name, fields=fields):
+                self.assertIsNone(self.event(name, **fields))
+                self.assertFalse(marker.exists())
+        self.assertIsNotNone(self.event("Notification", notification_type="elicitation_dialog"))
+        self.assertTrue(marker.exists())
+
     def test_final_stop_forwards_with_empty_or_absent_task_lists(self):
         self.assertIsNotNone(self.event())
         self.assertIsNotNone(self.event(background_tasks=[], session_crons=[]))

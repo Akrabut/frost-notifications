@@ -2,12 +2,13 @@
 # Frost's peon-ping notification_title_script. Peon sanitizes stdout to 50 chars;
 # the overlay reads full title parts and a validated click_url from the sidecar.
 # Keep all metadata work in one Python process to fit Peon's 2 second timeout.
-exec python3 - <<'PY'
+exec python3 - "$@" <<'PY'
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import tempfile
 import time
 
@@ -34,9 +35,24 @@ def project_context():
         return fallback
     tid = sid[6:] if sid.startswith('codex-') else sid
     codex_home = Path(env.get('CODEX_HOME') or home / '.codex')
+    database = codex_home / '.codex-global-state.sqlite'
     try:
-        with (codex_home / '.codex-global-state.json').open() as stream:
-            state = json.load(stream)
+        if database.is_file():
+            # Output directories moved into the active desktop account's scope.
+            # Reading the legacy JSON here gave stale paths even for named chats.
+            with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.08) as db:
+                values = db.execute("""
+                    SELECT key, value FROM settings WHERE scope='global' AND (
+                        key IN ('projectless-thread-ids', 'thread-project-assignments')
+                        OR key = 'electron-owner-value:thread-projectless-output-directories:' ||
+                           (SELECT json_extract(value, '$') FROM settings
+                            WHERE scope='global' AND key='electron-renderer-content-owner'))
+                """)
+                state = {key.split(':')[1] if key.startswith('electron-owner-value:') else key: json.loads(value)
+                         for key, value in values}
+        else:
+            with (codex_home / '.codex-global-state.json').open() as stream:
+                state = json.load(stream)
         if not isinstance(state, dict):
             return fallback
         ids = state.get('projectless-thread-ids', [])
@@ -50,7 +66,7 @@ def project_context():
         if tid in ids and not assignments.get(tid) and isinstance(output, str):
             if Path(output) in (Path(cwd), Path(cwd) / 'outputs'):
                 return 'Codex chat'
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, sqlite3.Error):
         pass
     return fallback
 
@@ -59,6 +75,25 @@ def codex_generated_description(tid, codex_home):
     # Automatic naming can update the UI without persisting threads.name.
     # This exact-session generated summary is a better fallback than a prompt;
     # it is not an authoritative copy of the visible title.
+    database = codex_home / '.codex-global-state.sqlite'
+    if database.is_file():
+        # Current desktop stores each account's descriptions separately. Resolve
+        # the active owner and the exact thread together in one read snapshot.
+        try:
+            path = '$."' + tid + '"'
+            with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.08) as db:
+                row = db.execute("""
+                    SELECT json_extract(descriptions.value, ?)
+                    FROM settings AS owner JOIN settings AS descriptions
+                      ON descriptions.scope = 'electron-owner-atoms:' || json_extract(owner.value, '$')
+                    WHERE owner.scope = 'global' AND owner.key = 'electron-renderer-content-owner'
+                      AND descriptions.key = 'thread-descriptions-v1'
+                      AND json_type(descriptions.value, ?) = 'text'
+                """, (path, path)).fetchone()
+            return row[0] if row and row[0].strip() else ''
+        except (OSError, sqlite3.Error):
+            return ''
+    # Older desktop builds have only the JSON cache.
     try:
         with (codex_home / '.codex-global-state.json').open() as stream:
             state = json.load(stream)
@@ -104,15 +139,19 @@ def claude_desktop_parts():
     if not (UUID.fullmatch(sid) or LOCAL_ID.fullmatch(sid)):
         return "", ""
     root = home / "Library/Application Support/Claude/claude-code-sessions"
+    # A live desktop process identifies its host record. Still verify the saved
+    # desktop and CLI identities before using either the label or the link.
+    host = env.get("FROST_CLAUDE_HOST_ID", "")
+    filename = host + ".json" if LOCAL_ID.fullmatch(host) else "local_*.json"
     matches = []
     try:
-        for path in root.glob("*/*/local_*.json"):
+        for path in root.glob("*/*/" + filename):
             try:
                 # Session identity is in the metadata header. Later fields can
                 # contain enormous prompt snapshots; parse only candidate files.
                 with path.open("rb") as stream:
                     prefix = stream.read(16384)
-                    if sid.encode("ascii") not in prefix:
+                    if filename == "local_*.json" and sid.encode("ascii") not in prefix:
                         continue
                     raw = prefix + stream.read(2 * 1024 * 1024 - len(prefix) + 1)
                 if len(raw) > 2 * 1024 * 1024:
@@ -185,6 +224,12 @@ chat = re.sub(r"https?://\S+", " ", chat)
 chat = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", chat).split())[:200]
 if platform == "Codex" and click_url and not chat:
     chat = "Untitled chat"
+
+# The dispatcher captures the result for this event directly. Only the
+# original Peon path needs a shared sidecar and its 50-character label.
+if sys.argv[1:] == ["--json"]:
+    print(json.dumps(dict(project=project, chat=chat, click_url=click_url)))
+    sys.exit(0)
 
 if sid:
     parts_dir = peon_dir / ".label-parts"

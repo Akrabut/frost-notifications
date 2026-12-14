@@ -1,6 +1,8 @@
 # Privacy and stored data
 
-Frost's runtime contains no analytics, remote logging, or hosted backend. It reads local Codex/Claude metadata to choose notification labels and chat navigation targets. Clicking a chat dispatches a local app URL. Peon and the agent apps have their own behavior and policies.
+Frost's runtime contains no analytics, remote logging, or hosted backend. It reads local Codex and Claude metadata to choose notification labels and chat navigation targets. Clicking a chat dispatches a local app URL. Peon and the agent apps have their own behavior and policies.
+
+For Claude desktop, Frost checks the local session record and process start time before using a live host ID. It verifies the saved conversation mapping and checks whether work has resumed. For Codex, Frost reads saved names, the active account's cached descriptions and workspace assignments, and per-turn timing. If the timing index is unavailable, it can read the last 256 KiB of a verified session log for a matching completion.
 
 ## What stays on disk
 
@@ -8,15 +10,15 @@ Frost runtime state lives inside the configured Peon directory unless a diagnost
 
 | Location | Contents |
 | --- | --- |
-| `.label-parts/` | Platform, project, chat labels, and validated navigation links. Old sidecars are pruned after two days. |
-| `.frost-delivery/queue.sqlite` | Pending delivery records, completion identities, timing state, and up to twenty shown-history labels/timestamps/links. Pending Codex records may temporarily include their rollout path until timing is resolved. |
+| `.label-parts/` | The stock Peon path writes platform, project, chat labels, and validated links here. It prunes files older than two days. Frost's desktop dispatcher receives labels directly for each event. |
+| `.frost-delivery/queue.sqlite` | Pending delivery records, completion identities, timing state, pending input turn IDs, and up to twenty shown-history labels, timestamps, statuses, and links. Pending Codex records may temporarily include their rollout path until timing is resolved. |
 | `.frost-delivery/recent.json` | The most recently opened history window's snapshot. |
 | `.frost-slots/` | Empty per-display/corner lock files. Do not remove while banners are visible. |
 | Installation backups and ledgers | Previous hook commands/configuration and resolved installation paths, used for ownership-aware rollback. |
 
 The Claude hook helper also creates `.frost-claude-hooks-backup.json` **beside the selected Claude settings file**, including when `--settings` selects another location. It contains the original full settings object and hook command, which can include sensitive settings, not just notification preferences. Keep this backup private and retain it until you no longer need hook restoration.
 
-A chat without a saved name may use a shortened prompt as its display label. Treat labels, history, hook backups, and pending records as private. History does not store response bodies or tool input, but labels themselves can be sensitive.
+A chat without a saved name may use a shortened prompt as its display label. Treat labels, history, hook backups, and pending records as private. History excludes response bodies and tool inputs. The viewer filters its snapshot in memory. Frost does not record search queries.
 
 The generated macOS Services workflow lives in your user Services directory and includes the resolved checkout, interpreter, and configuration locations. It is a machine-specific installed artifact, not a file to redistribute.
 

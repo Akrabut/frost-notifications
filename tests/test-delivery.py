@@ -54,13 +54,13 @@ class DeliveryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='frost-delivery-test-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        # Label resolution is separately exercised by test-label.py. This suite
-        # freezes a controlled producer sidecar instead of reading personal state.
+        # Isolate tests from the user's installed label producer and metadata.
         source_patch=patch.object(MOD,'HERE',self.root)
         source_patch.start()
         self.addCleanup(source_patch.stop)
         self.env = patch.dict(os.environ, {'CLAUDE_PEON_DIR':str(self.root), 'TERM_PROGRAM':'',
                                          'TMUX':'', '__CFBundleIdentifier':'', 'CLAUDE_CODE_ENTRYPOINT':'',
+                                         'CLAUDE_CONFIG_DIR':str(self.root/'claude'),
                                          'CODEX_HOME':str(self.root/'codex')})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -128,7 +128,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(self.records()),1)
         self.admit(self.event(sid='claude-a',event='UserPromptSubmit',turn=''),now=200,platform='Claude')
         self.admit(self.event(sid='claude-a',turn=''),now=204,platform='Claude')
-        self.assertEqual([r.get('duration_seconds') for r in self.records()],[12.5,4])
+        self.assertEqual([r.get('duration_seconds') for r in self.records()],[13,4])
 
     def test_claude_timing_ignores_children_and_other_sessions(self):
         self.admit(self.event(sid='claude-a',event='UserPromptSubmit'),now=100,platform='Claude')
@@ -188,7 +188,7 @@ class DeliveryTests(unittest.TestCase):
             deliveries=list(pool.map(lambda _: MOD.Delivery(legacy),range(12)))
         with deliveries[0].database() as db:
             row=dict(db.execute('SELECT * FROM sessions').fetchone())
-        self.assertEqual(row,dict(sid='claude-old',generation=2,started=10,completed=20,prompt_started=0))
+        self.assertEqual(row,dict(sid='claude-old',generation=2,started=10,completed=20,prompt_started=0,input_turn=None))
 
     def test_codex_native_duration_is_read_after_admission_and_frozen_across_retry(self):
         payload,transcript=self.codex_rollout(event_type='task_started')
@@ -233,6 +233,30 @@ class DeliveryTests(unittest.TestCase):
                 rendered=json.loads((self.root/'renders.jsonl').read_text().splitlines()[-1])
                 self.assertNotIn('duration_seconds',rendered['metadata'])
 
+    def test_codex_index_handles_rotated_logs_and_only_exact_completed_turns(self):
+        payload, path = self.codex_rollout()
+        tid = payload['session_id'].removeprefix('codex-')
+        with sqlite3.connect(path.parent / 'thread_history_1.sqlite') as db:
+            db.execute('CREATE TABLE thread_turns(thread_id, turn_id, status, duration_ms)')
+            db.executemany('INSERT INTO thread_turns VALUES (?,?,?,?)', [
+                (tid, 'turn-a', 'completed', 3250),
+                (tid, 'no-path', 'completed', 4100),
+                (tid, 'different', 'completed', 85000),
+                (tid, 'running', 'in_progress', 3000),
+                ('other', 'missing', 'completed', 7000),
+                (tid, 'bad', 'completed', -1),
+            ])
+        path.unlink()
+        for turn in ('turn-a', 'running', 'bad', 'missing', 'no-path'):
+            with self.subTest(turn=turn):
+                if turn == 'no-path':
+                    payload.pop('transcript_path')
+                self.admit(dict(payload, turn_id=turn))
+                self.ready()
+                self.assertTrue(self.render())
+                metadata = json.loads((self.root/'renders.jsonl').read_text().splitlines()[-1])['metadata']
+                self.assertEqual(metadata.get('duration_seconds'), {'turn-a':3.25, 'no-path':4.1}.get(turn))
+
     def test_codex_rollout_path_must_match_saved_exact_thread(self):
         payload,transcript=self.codex_rollout()
         arbitrary=self.root/'arbitrary.jsonl';arbitrary.write_text(transcript.read_text())
@@ -261,6 +285,181 @@ class DeliveryTests(unittest.TestCase):
             'turn_id':'oversized','duration_ms':1000,'other':'x'*(256*1024)}})+'\n')
         self.admit(payload);self.ready();self.assertTrue(self.render())
         self.assertNotIn('duration_seconds',json.loads((self.root/'renders.jsonl').read_text().splitlines()[-1])['metadata'])
+
+    def test_only_documented_claude_limit_failures_show_and_details_are_private(self):
+        for event in ('PreCompact','PostCompact'):
+            self.assertTrue(self.admit(self.event(event=event),platform='Claude'))
+        self.assertTrue(self.admit(self.event(event='Notification',notification_type='idle_prompt'),platform='Claude'))
+        self.assertFalse(self.admit(self.event(event='StopFailure',error='server_error'),platform='Claude'))
+        self.assertEqual(self.records(),[])
+        for error,detail in [('rate_limit','Rate limit'),('max_output_tokens','Output token cap')]:
+            self.assertTrue(self.admit(self.event(event='StopFailure',error=error,error_details='secret diagnostic'),platform='Claude'))
+            self.assertTrue(self.render())
+            rendered = json.loads((self.root/'renders.jsonl').read_text().splitlines()[-1])
+            self.assertEqual((rendered['args'][10],rendered['args'][8]),('limit',detail))
+            self.assertNotIn('secret diagnostic',str(rendered))
+            self.assertEqual(self.delivery.history()[0]['status'],'limit')
+
+    def test_claude_questions_show_as_input_not_approval(self):
+        self.assertTrue(self.admit(self.event(event='PermissionRequest',tool_name='AskUserQuestion'),platform='Claude'))
+        self.assertTrue(self.admit(self.event(event='Notification',notification_type='elicitation_url_dialog'),platform='Claude'))
+        self.assertEqual([row['kind'] for row in self.records()],['question','question'])
+
+    def test_delayed_input_cannot_reappear_after_a_terminal_event_or_new_prompt(self):
+        for event in ('Stop','SessionEnd','UserPromptSubmit','StopFailure'):
+            with self.subTest(event=event):
+                sid='claude-'+event
+                original=self.delivery.labels
+                def interrupted(payload,platform):
+                    self.delivery.observe(self.event(sid=sid,event=event),time.time())
+                    return original(payload,platform)
+                with patch.object(self.delivery,'labels',side_effect=interrupted):
+                    self.assertTrue(self.admit(self.event(sid=sid,event='PermissionRequest'),platform='Claude'))
+                self.assertEqual(self.records(),[])
+
+    def claude_registry(self, sid, status, changed, **overrides):
+        directory = Path(os.environ['CLAUDE_CONFIG_DIR']) / 'sessions'
+        directory.mkdir(parents=True, exist_ok=True)
+        pid = os.getpid()
+        started = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'lstart='],
+                                          text=True, env=dict(os.environ, LC_ALL='C', TZ='UTC')).strip()
+        state = dict(sessionId=sid, kind='interactive', status=status, pid=pid,
+                     procStart=started, statusUpdatedAt=int(changed*1000))
+        state.update(overrides)
+        (directory / f'{pid}.json').write_text(json.dumps(state))
+
+    def test_claude_busy_ending_turn_settles_to_idle_and_shows_once(self):
+        stop = time.time()
+        self.claude_registry('claude-a', 'busy', stop - 10)
+        self.admit(self.event(sid='claude-a'), now=stop, platform='Claude')
+        self.ready()
+        self.assertFalse(self.render())
+        self.assertEqual(len(self.delivery.pending()), 1)
+        self.assertFalse((self.root/'renders.jsonl').exists())
+        self.claude_registry('claude-a', 'idle', stop + .01)
+        self.ready()
+        self.assertTrue(self.render())
+        self.assertEqual(self.delivery.pending(), [])
+        self.assertEqual(len(self.delivery.history()), 1)
+
+    def test_claude_still_busy_after_grace_expires_without_alert(self):
+        stop = time.time() - 6
+        self.claude_registry('claude-a', 'busy', stop - 10)
+        self.admit(self.event(sid='claude-a'), now=stop, platform='Claude')
+        self.assertFalse(self.render())
+        self.assertEqual(self.delivery.pending(), [])
+        self.assertEqual(self.delivery.history(), [])
+        self.assertFalse((self.root/'renders.jsonl').exists())
+
+    def test_claude_newer_registry_activity_suppresses_completion(self):
+        for state in ('busy', 'waiting'):
+            with self.subTest(state=state):
+                sid = f'claude-{state}'
+                stop = time.time() - 2
+                self.claude_registry(sid, state, stop + .5)
+                self.admit(self.event(sid=sid), now=stop, platform='Claude')
+                self.assertFalse(self.render())
+                self.assertEqual(self.delivery.pending(), [])
+        self.assertFalse((self.root/'renders.jsonl').exists())
+        self.assertEqual(self.delivery.history(), [])
+
+    def test_real_final_reply_with_identical_text_times_from_original_prompt(self):
+        for final_before_worker in (False, True):
+            with self.subTest(final_before_worker=final_before_worker):
+                sid = f'claude-repeat-{final_before_worker}'
+                first = time.time() - 3
+                final = first + 1
+                stop = self.event(sid=sid, turn='')  # Same message and prompt generation.
+                self.admit(dict(stop, hook_event_name='UserPromptSubmit'), now=first-10, platform='Claude')
+                self.admit(stop, now=first, platform='Claude')
+                self.claude_registry(sid, 'busy', first + .2)
+                if not final_before_worker:
+                    self.assertFalse(self.render())
+                self.claude_registry(sid, 'idle', final + .1)
+                self.admit(stop, now=final, platform='Claude')
+                self.ready()
+                self.assertTrue(self.render())
+                self.assertEqual(self.delivery.pending(), [])
+                rendered = json.loads((self.root/'renders.jsonl').read_text().splitlines()[-1])
+                self.assertEqual(rendered['metadata']['duration_seconds'], 11)
+
+    def test_claude_resumes_during_entrance_without_completion_audio(self):
+        stop = time.time() - 2
+        self.claude_registry('claude-a', 'idle', stop + .1)
+        self.admit(self.event(sid='claude-a'), now=stop, platform='Claude')
+        (self.root/'render-mode').write_text('slow')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.render)
+            deadline = time.monotonic() + 2
+            while not (self.root/'renders.jsonl').exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue((self.root/'renders.jsonl').exists())
+            self.claude_registry('claude-a', 'busy', time.time())
+            self.assertFalse(pending.result(timeout=3))
+        self.assertEqual(self.delivery.history(), [])
+        self.assertEqual(self.delivery.pending(), [])
+        self.assertFalse((self.root/'sounds.jsonl').exists())
+
+    def test_claude_wrong_session_or_reused_pid_does_not_hide_completion(self):
+        for sid, overrides in [('wrong-session', {'sessionId':'other-chat'}),
+                               ('reused-pid', {'procStart':'Sun Jan  1 00:00:00 1984'})]:
+            with self.subTest(sid=sid):
+                stop = time.time() - 2
+                self.claude_registry(sid, 'busy', stop + .5, **overrides)
+                self.admit(self.event(sid=sid), now=stop, platform='Claude')
+                self.assertTrue(self.render())
+        self.assertEqual(len(self.delivery.history()), 2)
+
+    def test_claude_new_prompt_during_labels_suppresses_old_completion_at_render(self):
+        original = self.delivery.labels
+        def labels(payload, platform):
+            self.delivery.observe(dict(payload, hook_event_name='UserPromptSubmit'), time.time())
+            return original(payload, platform)
+        with patch.object(self.delivery, 'labels', side_effect=labels):
+            self.admit(self.event(sid='claude-a'), now=time.time()-2, platform='Claude')
+        self.assertFalse(self.render())
+        self.assertEqual(self.delivery.pending(), [])
+        self.assertFalse((self.root/'renders.jsonl').exists())
+
+    def test_claude_request_replaces_a_pending_completion_without_registry(self):
+        self.admit(self.event(sid='claude-a', turn=''), now=time.time()-2, platform='Claude')
+        self.admit(self.event(sid='claude-a', turn='', event='PermissionRequest'), platform='Claude')
+        self.assertTrue(self.render())
+        self.assertFalse(self.render())
+        self.assertEqual([row['status'] for row in self.delivery.history()], ['permission'])
+        self.assertEqual(self.delivery.pending(), [])
+
+    def test_quick_reply_to_real_prompt_still_sounds_after_its_timer_is_cleared(self):
+        start = time.time() - 2
+        for event, offset in [('SessionStart', 0), ('UserPromptSubmit', .1), ('Stop', .3)]:
+            self.admit(self.event(sid='claude-quick', event=event, turn=''), now=start+offset, platform='Claude')
+        self.assertTrue(self.render())
+        self.assertEqual(len(self.sounds()), 1)
+
+    def test_codex_request_arriving_while_stop_resolves_cannot_outlive_stop(self):
+        original = self.delivery.labels
+        def overlap(payload, platform):
+            if payload['hook_event_name'] == 'Stop':
+                self.admit(self.event(event='PermissionRequest'))
+            return original(payload, platform)
+        with patch.object(self.delivery, 'labels', side_effect=overlap):
+            self.admit()
+        self.assertEqual([row['kind'] for row in self.delivery.pending()], ['complete'])
+
+    def test_resuming_chat_retires_only_its_own_visible_completion(self):
+        # Both renderer handles stay alive after acknowledging native visibility.
+        self.renderer.write_text(FAKE_RENDERER + '\ntime.sleep(1.4)\n')
+        stop = time.time() - 2
+        self.claude_registry('resumed', 'idle', stop + .2)
+        for sid in ('resumed', 'other'):
+            self.admit(self.event(sid=sid), now=stop, platform='Claude')
+            self.assertTrue(self.render())
+        resumed, other = self.delivery.children
+        self.claude_registry('resumed', 'busy', time.time())
+        self.delivery.retire_resumed_banners()
+        self.assertLess(resumed.wait(timeout=2), 0)
+        self.assertIsNone(other.poll())
+        self.assertEqual(len(self.delivery.history()), 2)
 
     def test_two_chats_and_distinct_turns_are_not_globally_suppressed(self):
         self.assertTrue(self.admit(now=100))
@@ -292,19 +491,84 @@ class DeliveryTests(unittest.TestCase):
         self.assertNotIn(b'SECRET_TOOL_TEXT',self.delivery.db_path.read_bytes())
 
     def test_frozen_metadata_and_one_sound_per_completion_burst(self):
-        label=self.root/'.label-parts/codex-chat-a.json'
-        label.parent.mkdir()
+        label = self.root/'producer.json'
+        (self.root/'peon-label.sh').write_text('cat "$CLAUDE_PEON_DIR/producer.json"')
         label.write_text('{"platform":"Codex","project":"Demo","chat":"Original title"}')
         self.admit()
-        self.admit(self.event(sid='codex-chat-b'))
         label.write_text('{"platform":"Codex","chat":"Later title"}')
+        self.admit(self.event(sid='codex-chat-b'))
         self.assertTrue(self.render())
         self.assertTrue(self.render())
         rows=self.delivery.history()
         self.assertEqual(len(rows),2)
         self.assertIn('Original title',[x['chat'] for x in rows])
+        self.assertIn('Later title',[x['chat'] for x in rows])
         self.assertEqual(len(self.sounds()),1)
         self.assertEqual(self.sounds()[0][0:2],['-v','0.2'])
+
+    def test_startup_does_not_mute_live_approval_or_explicit_question(self):
+        for platform, tool, expected in [('Claude', 'AskUserQuestion', 'question'), ('Codex', 'Bash', 'permission')]:
+            with self.subTest(platform=platform):
+                sid = platform + '-early'
+                self.admit(self.event(sid=sid, event='SessionStart'), platform=platform)
+                self.admit(self.event(sid=sid, event='PermissionRequest', tool_name=tool), platform=platform)
+                self.assertTrue(self.render())
+                self.assertEqual(self.delivery.history()[0]['status'], expected)
+
+    def test_permission_detail_only_exposes_a_known_action(self):
+        for tool, expected in [('Bash', 'Run a command'), ('Edit', 'Edit a file'), ('ExitPlanMode', 'Review plan'),
+                               ('mcp__private_workspace__secret_tool', ''), (None, '')]:
+            with self.subTest(tool=tool):
+                payload = self.event(event='PermissionRequest', tool_name=tool, tool_input={'command':'sensitive'})
+                self.admit(payload)
+                self.assertTrue(self.render())
+                line = (self.root/'renders.jsonl').read_text().splitlines()[-1]
+                self.assertEqual(json.loads(line)['args'][8], expected)
+                self.assertNotIn('sensitive', line)
+                self.assertNotIn('private_workspace', line)
+
+    def test_paused_and_child_events_skip_title_lookups(self):
+        with patch.object(self.delivery, 'labels', side_effect=AssertionError('unexpected lookup')):
+            self.admit(self.event(agent_id='child'))
+            (self.root/'.paused').touch()
+            self.admit()
+        self.assertEqual(self.delivery.pending(), [])
+
+    def test_broken_audio_player_does_not_block_later_jobs_or_leave_files(self):
+        self.admit()
+        self.admit(self.event(sid='codex-chat-b'))
+        self.delivery.worker([sys.executable, str(self.renderer)], [str(self.root/'missing-player')])
+        self.assertEqual(len(self.delivery.history()), 2)
+        self.assertEqual(self.delivery.pending(), [])
+        self.assertFalse(list(self.delivery.root.glob('*.meta.json')))
+        self.assertFalse(list(self.delivery.root.glob('*.ack.json')))
+
+    def test_invalid_project_ttl_does_not_stall_other_chats(self):
+        self.cfg['notification_dismiss_seconds'] = 'NaN'
+        self.config()
+        self.admit()
+        self.assertTrue(self.render())
+        row = json.loads((self.root/'renders.jsonl').read_text().splitlines()[0])
+        self.assertEqual(row['args'][4], '7')
+
+    def test_stop_retires_already_visible_approval_only_for_its_session(self):
+        self.renderer.write_text(FAKE_RENDERER + '\ntime.sleep(1.5)\n')
+        for sid in ('codex-a', 'codex-b'):
+            self.admit(self.event(sid=sid, event='PermissionRequest'))
+            self.assertTrue(self.render())
+        done, waiting = self.delivery.children
+        self.admit(self.event(sid='codex-a'))
+        self.delivery.retire_resumed_banners()
+        self.assertLess(done.wait(timeout=2), 0)
+        self.assertIsNone(waiting.poll())
+        self.assertEqual(len(self.delivery.history()), 2)
+
+    def test_duplicate_stop_does_not_cancel_another_turn_approval(self):
+        self.admit(self.event(turn='finished'))
+        self.admit(self.event(turn='waiting', event='PermissionRequest'))
+        self.admit(self.event(turn='finished'))
+        self.assertEqual([(row['kind'], row['turn']) for row in self.delivery.pending()],
+                         [('permission', 'waiting'), ('complete', 'finished')])
 
     def test_priority_requests_admit_independently_with_longer_lifetime(self):
         self.admit()
@@ -406,6 +670,22 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(self.delivery.history()),1)
         self.assertFalse((self.root/'renders.jsonl').exists())
 
+    def test_waiting_for_a_crashed_worker_does_not_block_another_chat(self):
+        self.admit(self.event(event='PermissionRequest'))
+        with self.delivery.database(True) as db:
+            db.execute('UPDATE jobs SET attempt=?,launched=?,pid=0',('c' * 32, time.time()))
+        self.admit(self.event(sid='codex-other',event='PermissionRequest'))
+        self.assertTrue(self.render())
+        self.assertEqual([x['session_id'] for x in self.delivery.history()], ['codex-other'])
+        self.assertEqual([x['sid'] for x in self.delivery.pending()], ['codex-chat-a'])
+        self.assertFalse(self.render())
+
+    def test_no_queue_writes_while_only_a_visible_banner_remains(self):
+        self.delivery.children.append(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(.25)']))
+        with patch.object(self.delivery, 'deliver_one', wraps=self.delivery.deliver_one) as launch:
+            self.delivery.worker()
+            launch.assert_not_called()
+
     def test_duplicate_event_restarts_previously_unspawned_queue(self):
         self.admit()
         with patch.object(self.delivery,'start_worker') as start:
@@ -453,13 +733,24 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(self.delivery.history()),1)
         self.assertFalse((self.root/'renders.jsonl').exists())
 
+    def test_failed_lookup_never_reuses_a_stale_title_or_destination(self):
+        label = self.root/'.label-parts/claude-a.json'
+        label.parent.mkdir()
+        label.write_text('{"chat":"Old title","click_url":"claude://claude.ai/epitaxy/local_old"}')
+        (self.root/'peon-label.sh').write_text('exit 1')
+        self.admit(self.event(sid='claude-a'), platform='Claude')
+        self.assertEqual(self.records()[0]['chat'], '')
+        self.assertEqual(self.records()[0]['click_url'], '')
+
     def test_history_is_bounded_and_unsafe_destination_is_omitted(self):
-        label=self.root/'.label-parts/codex-chat-a.json'; label.parent.mkdir()
+        label = self.root/'producer.json'
+        (self.root/'peon-label.sh').write_text('cat "$CLAUDE_PEON_DIR/producer.json"')
         label.write_text('{"platform":"Codex","click_url":"https://bad.example","chat":"Safe label"}')
         for n in range(22):
             self.admit(self.event(turn=str(n)))
             self.render()
         self.assertEqual(len(self.delivery.history()),20)
+        self.assertTrue(all(x['chat']=='Safe label' for x in self.delivery.history()))
         self.assertTrue(all(not x['click_url'] for x in self.delivery.history()))
 
 

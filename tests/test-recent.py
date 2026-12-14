@@ -331,6 +331,12 @@ for (const bad of [url + '?delete=1','file:///tmp/private','https://example.com'
 assert.equal(ctx.frostRecentDestination({platform:'Codex',session_id:'codex-other',click_url:url,bundle_id:'bad'}).bundle,'com.openai.codex');
 assert.equal(ctx.frostRecentDestination({platform:'Claude',session_id:'cli',click_url:'file:///tmp/private',bundle_id:'bad'}).bundle,'com.anthropic.claudefordesktop');
 assert.equal(ctx.frostRecentDestination({platform:'unknown',click_url:'file:///tmp/private',bundle_id:'evil'}).bundle,'');
+const rendered = ctx.frostRecentText({platform:'Codex', chat:'Export', project:'Codex chat', status:'permission'});
+assert.equal(rendered.title,'Export');
+assert.equal(rendered.context,'Codex · Approval requested');
+const fallback = ctx.frostRecentText({platform:'Claude', project:'Editor', status:'question'});
+assert.equal(fallback.title,'Editor');
+assert.equal(fallback.context,'Claude · Input requested');
 '''
         result = subprocess.run(['node', '-e', script, str(self.source / 'mac-recent-frost.js')], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -427,7 +433,9 @@ function run(argv) {
     @unittest.skipUnless(sys.platform == 'darwin' and os.environ.get('FROST_TEST_NATIVE_RECENT') == '1', 'explicit controlled native viewer probe')
     def test_native_viewer_readable_rows_focus_and_close(self):
         snapshot, report = self.root / 'recent.json', self.root / 'native-report.json'
-        snapshot.write_text(json.dumps([row(number) for number in range(20, 0, -1)]))
+        items = [row(number) for number in range(20, 0, -1)]
+        items[7].update(chat='Export checklist', project='Studio', status='permission', click_url='')
+        snapshot.write_text(json.dumps(items))
         candidate = (self.source / 'mac-recent-frost.js').read_text()
         marker = '  $.NSApp.run;'
         self.assertEqual(candidate.count(marker), 1)
@@ -438,7 +446,22 @@ function run(argv) {
     var frontRank=normalWindows.findIndex(function(w){return w.kCGWindowNumber===Number(win.windowNumber);});
     var fields = rowFields.map(function(v){ return {text:ObjC.unwrap(v.stringValue), font:v.font.pointSize,
       height:v.bounds.size.height, metric:v.font.ascender-v.font.descender+v.font.leading}; });
-    $(JSON.stringify({count:rows.length,fields:fields,key:!!win.isKeyWindow,active:!!$.NSApp.isActive,visible:!!win.isVisible,alpha:Number(win.alphaValue),
+    function query(value) {
+      search.setStringValue($(value));
+      search.sendActionTo(search.action, handler);
+      return entries.filter(function(entry){ return !entry.view.isHidden; });
+    }
+    win.setContentSize($.NSMakeSize(860,415));
+    var visible=query('  CHECKlist  studio ApProVal ');
+    var result={count:visible.length, aboveList:heading.frame.origin.y >= scroll.frame.size.height,
+      resized:entries[0].view.frame.size.width, top:scroll.contentView.bounds.origin.y};
+    if (visible.length===1) {
+      var item=visible[0].view, button=item.subviews.lastObject;
+      result.y=item.frame.origin.y; result.tag=Number(button.tag); result.label=ObjC.unwrap(button.title);
+    }
+    result.none=query('no-match').length; result.message=!empty.isHidden;
+    result.restored=query('').length; result.hidden=!!empty.isHidden;
+    $(JSON.stringify({filtered:result,count:rows.length,fields:fields,key:!!win.isKeyWindow,active:!!$.NSApp.isActive,visible:!!win.isVisible,alpha:Number(win.alphaValue),
       policy:Number($.NSApp.activationPolicy),runningActive:!!$.NSRunningApplication.currentApplication.isActive,
       finished:!!$.NSRunningApplication.currentApplication.isFinishedLaunching,canKey:!!win.canBecomeKeyWindow,
       frontRank:frontRank,documentHeight:document.bounds.size.height,viewportHeight:scroll.contentView.bounds.size.height})).writeToFileAtomicallyEncodingError($('REPORT'),true,4,null);
@@ -457,6 +480,11 @@ function run(argv) {
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         shown = json.loads(report.read_text())
         self.assertEqual(shown['count'], 20)
+        filtered = shown['filtered']
+        self.assertTrue(filtered['aboveList'])
+        self.assertGreater(filtered.pop('resized'), 800)
+        self.assertEqual(filtered, {'count':1, 'aboveList':True, 'top':0, 'y':0, 'tag':7, 'label':'Open app',
+                                    'none':0, 'message':True, 'restored':20, 'hidden':True})
         self.assertTrue(shown['visible'])
         self.assertGreater(shown['alpha'], 0)
         self.assertEqual(shown['frontRank'], 0, 'explicit history window must be in front of ordinary application windows')

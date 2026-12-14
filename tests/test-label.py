@@ -3,10 +3,12 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "peon-label.sh"
@@ -87,6 +89,31 @@ class Labels(unittest.TestCase):
         self.assertEqual(data.get("click_url"), "claude://claude.ai/epitaxy/" + DESKTOP_SID)
         self.assertEqual(data["chat"], 'Review "quoted" title')
 
+    def test_desktop_registry_resolves_only_the_matching_chat(self):
+        self.desktop_session()
+        sessions = self.home / '.claude/sessions'
+        sessions.mkdir(parents=True)
+        pid = os.getpid()
+        started = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'lstart='],
+                                          text=True, env=dict(os.environ, LC_ALL='C', TZ='UTC')).strip()
+        entry = dict(sessionId=SID, pid=pid, entrypoint='claude-desktop', kind='interactive',
+                     hostSessionId=DESKTOP_SID, procStart=started)
+        path = sessions / f'{pid}.json'
+        path.write_text(json.dumps(entry))
+        self.desktop_session('local_second', title='Duplicate')
+        with patch.dict(os.environ, self.env, clear=True):
+            delivery = runpy.run_path(str(SCRIPT.with_name('frost-dispatch.py')))['Delivery'](self.peon)
+            def labels():
+                return delivery.labels(dict(session_id=SID, cwd='/repo'), 'Claude')
+            self.assertEqual(labels()['chat'], 'Review "quoted" title')
+            self.assertEqual(labels()['click_url'], 'claude://claude.ai/epitaxy/' + DESKTOP_SID)
+            self.assertFalse((self.peon / '.label-parts').exists())
+            self.desktop_session(cliSessionId='another-chat', title='Not our chat')
+            self.assertFalse(labels()['click_url'])
+            self.desktop_session()
+            path.write_text(json.dumps(dict(entry, procStart='stale')))
+            self.assertFalse(labels()['click_url'])
+
     def test_claude_never_guesses_desktop_id_from_cli_id(self):
         _, data = self.label()
         self.assertFalse(data.get("click_url"))
@@ -126,6 +153,23 @@ class Labels(unittest.TestCase):
         _, data = self.label()
         self.assertEqual(data['chat'], 'Review the release checklist')
         self.assertEqual(data['click_url'], 'codex://threads/' + SID)
+
+    def test_current_codex_description_uses_only_the_active_owner(self):
+        self.codex_database(named=False)
+        self.write_codex_description({SID: 'Stale legacy title'})
+        path = Path(self.env['CODEX_HOME']) / '.codex-global-state.sqlite'
+        owner = 'a' * 64
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))')
+            db.executemany('INSERT INTO settings VALUES(?,?,?)', [
+                ('global', 'electron-renderer-content-owner', json.dumps(owner)),
+                ('electron-owner-atoms:' + owner, 'thread-descriptions-v1', json.dumps({SID: 'Current title'})),
+                ('electron-owner-atoms:' + 'b' * 64, 'thread-descriptions-v1', json.dumps({SID: 'Other account'})),
+            ])
+        self.assertEqual(self.label()[1]['chat'], 'Current title')
+        with sqlite3.connect(path) as db:
+            db.execute("DELETE FROM settings WHERE scope='global'")
+        self.assertEqual(self.label()[1]['chat'], 'Private initial prompt')
 
     def test_codex_saved_name_precedes_generated_description(self):
         self.codex_database()
@@ -227,6 +271,30 @@ class Labels(unittest.TestCase):
         self.write_codex_context(**{'thread-project-assignments': {SID: '/real-project/we'}})
         _, data = self.label()
         self.assertEqual(data['project'], 'we')
+
+    def test_current_workspace_context_is_owner_scoped_and_checks_assignment(self):
+        self.codex_database()
+        self.env['PEON_CWD'] = '/generated/we'
+        self.write_codex_context(**{'thread-projectless-output-directories': {}})
+        with sqlite3.connect(Path(self.env['CODEX_HOME']) / '.codex-global-state.sqlite') as db:
+            db.execute('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))')
+            key = 'electron-owner-value:thread-projectless-output-directories:'
+            db.executemany("INSERT INTO settings VALUES('global',?,?)", [
+                ('electron-renderer-content-owner', json.dumps('active')),
+                ('projectless-thread-ids', json.dumps([SID])),
+                ('thread-project-assignments', '{}'),
+                (key + 'active', json.dumps({SID:'/generated/we/outputs'})),
+                (key + 'other', json.dumps({SID:'/other/name/outputs'})),
+            ])
+            db.commit()
+            self.assertEqual(self.label()[1]['project'], 'Codex chat')
+            self.env['PEON_CWD'] = '/other/name'
+            self.assertEqual(self.label()[1]['project'], 'name')
+            self.env['PEON_CWD'] = '/generated/we'
+            db.execute("UPDATE settings SET value=? WHERE key='thread-project-assignments'",
+                       (json.dumps({SID: {'path':'/generated/we'}}),))
+            db.commit()
+            self.assertEqual(self.label()[1]['project'], 'we')
 
     def test_unrelated_directory_is_not_renamed_by_projectless_flag(self):
         self.codex_database()

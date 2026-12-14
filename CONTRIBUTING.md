@@ -19,10 +19,10 @@ On an unlocked macOS desktop, these explicitly create temporary native windows:
 ```sh
 python3 tests/test-native-slots.py
 python3 tests/test-native-ui.py
-FROST_TEST_NATIVE_SERVICES=1 python3 tests/test-recent.py
+FROST_TEST_NATIVE_RECENT=1 FROST_TEST_NATIVE_SERVICES=1 python3 tests/test-recent.py
 ```
 
-The Services opt-in additionally requires a functioning user Automator/Services environment. These tests use fixture state; they do not prove natural agent completion or successful destination-chat navigation. Verify a real event and click when changing integrations.
+The recent-history test briefly opens a viewer with synthetic conversations and checks filtering and resizing. The Services opt-in additionally requires a functioning user Automator/Services environment. These tests use fixture state. Verify a real event and click when changing integrations.
 
 Use the existing native JXA launcher when adding subprocesses: Python itself may run under Rosetta on Apple silicon. Keep token-bound shown acknowledgements, session ownership, input priority, and graceful omission of unavailable timing intact.
 

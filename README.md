@@ -8,13 +8,13 @@ Readable chat titles, quiet glass, subtle doodles, and a little color. Parallel 
 | --- | --- |
 | ![Codex banner with a synthetic chat title](docs/images/dark.png) | ![Claude banner with a synthetic chat title](docs/images/light.png) |
 
-- Native app icon, project context, two-line chat title, and clear completion/input status.
+- Aligned app icon and name, project context, and a chat title that wraps to two lines. Hover over a shortened title to see the full available label.
 - System light/dark appearance, random color tints, and doodles, contours, or grain.
-- Short entrance/exit animations and a thin lifetime indicator; bounded hover pause.
-- Compact **Took 2m 14s** completion detail when timing is available.
+- Short entrance and exit animations, a status-colored countdown, and a bounded hover pause.
+- Elapsed time in the header when available. Approvals can show a short action such as **Run a command** without exposing the command or its arguments.
 - Click to open the matching chat when a local mapping exists, otherwise focus its app.
 - Optional durable delivery: five visible cards, queued overflow, priority for input, and one completion sound per burst.
-- Local recent-notification history. No analytics or hosted service.
+- Search your last 20 notifications by chat, project, app, or status. Search runs locally.
 - Respects Reduce Motion, Reduce Transparency, and Increase Contrast.
 
 ## Requirements
@@ -44,7 +44,7 @@ This selects the glass overlay, top-right position, and one display. It preserve
 python3 claude/install-hook.py
 ```
 
-The helper preserves unrelated hooks, matchers, timeouts, and asynchronous execution. It does not create missing Peon registrations.
+The helper preserves unrelated hooks, matchers, timeouts, and asynchronous execution. When it finds a Peon compaction hook and no existing Peon or Frost failure hook, it adds a `StopFailure` hook for rate limits and output-length limits. It leaves base Peon registration to Peon.
 
 **Shared delivery and history:**
 
@@ -63,6 +63,10 @@ bash install.sh --doctor
 ```
 
 The doctor opens no windows. `bash install.sh --doctor --render` explicitly shows a short visual preview. A successful process exit cannot prove click-to-chat navigation; test that with a real banner.
+
+### Updating from v0.1.0
+
+Update the checkout you installed from with `git pull --ff-only`. The linked renderer and dispatcher pick up the changes on the next launch. If you use the Claude bridge, rerun `python3 claude/install-hook.py` to pick up the limit hook, using the same settings path and environment as before. Run `bash install.sh --doctor` to check the installation.
 
 ### Custom locations
 
@@ -98,14 +102,16 @@ python3 frost recent
 python3 frost resume
 ```
 
-Recent history contains up to twenty shown labels and timestamps. Delivery runs on demand, without an always-on daemon. A later eligible hook or `resume` recovers queued work; pending items expire after ten minutes. Sound follows a confirmed visible banner; a crash immediately before audio launch can lose a reserved sound.
+Open history with **Control–Option–Command–N** or `python3 frost recent`. Type words from the chat title, project, app, or status to narrow the list. For example, `Claude approval` finds recent Claude approval requests. History records what was shown, so a request there may already be resolved. Opening history is silent.
+
+Delivery runs on demand. A later eligible hook or `resume` recovers queued work. Pending items expire after ten minutes. A resolved request can disappear early when Frost observes the matching turn end or work resume. Sound follows a confirmed visible banner. A crash immediately before audio launch can lose a reserved sound.
 
 ## Privacy and limitations
 
 Frost reads local chat metadata to resolve names and navigation. An unnamed chat can use a shortened opening-prompt label. Labels, links, pending records, and recent history remain on your machine. Debug logs and screenshots can contain chat text: see [privacy and stored data](docs/privacy.md) before sharing diagnostics.
 
-- **Response ready** means the main turn ended, not that every background task succeeded. Claude completion is suppressed while reported background work remains active.
-- Duration is optional elapsed time. Claude measures observed prompt-to-Stop time, including waits. Codex uses a matching native completion record when it is available. Missing or invalid timing stays hidden; queued display time is excluded.
+- **Response ready** means the main turn ended. Frost waits briefly for Claude to settle and checks activity in the same chat when available. Reported ongoing work, compaction, and idle reminders stay quiet. A chat can still resume after an alert has sounded.
+- Claude duration runs from the observed prompt to the final response, including waits. Codex uses the exact completed turn in its local history index or a matching completion in the verified session log. Missing or invalid timing stays hidden. Time spent waiting for a banner slot is excluded.
 - Saved names take priority. Codex can show a generated UI name that has not been saved; its local description fallback may differ. Unknown chats never borrow another chat's label.
 - Chat navigation depends on private app metadata and routes; app upgrades can require adjustments. CLI-only or ambiguous sessions may open the app instead of a chat.
 - The durable route supports desktop glass delivery. Terminal origins, non-glass/sound-only modes, active Focus/headphone/meeting controls, custom label preemptors, and advanced pack features use stock Peon behavior and its delivery limits.

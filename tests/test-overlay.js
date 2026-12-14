@@ -49,6 +49,23 @@ assert.equal(ctx.frostHeadline('Codex', 'project', '', 'Codex project', 'Task fi
 assert.equal(ctx.frostHeadline('', '', '', 'A useful custom label', 'Task finished'), 'A useful custom label');
 console.log('metadata-free headline checks passed');
 
+const graphemes = new Intl.Segmenter(undefined, {granularity: 'grapheme'});
+const size = s => Array.from(graphemes.segment(s)).length;
+function lines(text, width) {
+  const result = Array.from(ctx.frostTitleLines(text, width, size));
+  assert.ok(result.length <= 2 && result.every(line => size(line) <= width && line.trim() === line));
+  return result;
+}
+assert.deepEqual(lines('Check    audio sync', 16), ['Check audio sync']);
+assert.deepEqual(lines('review this example today', 19), ['review this', 'example today']);
+assert.deepEqual(lines('字幕を確認して配置する', 6), ['字幕を確認し', 'て配置する']);
+assert.deepEqual(lines('abcd👩🏽‍💻efghijkl', 5), ['abcd👩🏽‍💻', 'efgh…']);
+assert.deepEqual(lines('ABCD éfghijkl', 5), ['ABCD', 'éfgh…']);
+assert.deepEqual(lines('123456789012345 🎧', 9), ['123456789', '012345 🎧']);
+assert.deepEqual(lines('Check the final episode cut and confirm the new captions', 42),
+  ['Check the final episode cut', 'and confirm the new captions']);
+console.log('grapheme wrapping, balancing and ellipsis checks passed');
+
 assert.equal(typeof ctx.frostDurationLabel, 'function');
 for (const [seconds, expected] of [[0, 'Took <1s'], [.7, 'Took <1s'], [8, 'Took 8s'],
   [134.4, 'Took 2m 14s'], [120, 'Took 2m'], [3723, 'Took 1h 2m'], [3600, 'Took 1h']]) {

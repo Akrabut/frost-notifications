@@ -79,6 +79,53 @@ class ClaudeInstallTests(unittest.TestCase):
         self.install()
         self.assertEqual((self.settings.read_bytes(), self.backup.read_bytes()), before)
 
+    def test_upgrades_existing_install_and_restores_unrelated_failure_hooks(self):
+        original = copy.deepcopy(self.original)
+        original["hooks"]["PreCompact"] = [{"hooks": [{"type": "command", "command": self.original_command}]}]
+        original["hooks"]["StopFailure"] = [{"matcher":"authentication_failed","hooks":[{"type":"command","command":"unrelated"}]}]
+        wrapper = "bash " + shlex.quote(str(self.wrapper))
+        previous = copy.deepcopy(original)
+        for groups in previous["hooks"].values():
+            for group in groups:
+                for hook in group["hooks"]:
+                    if hook.get("command") == self.original_command:
+                        hook["command"] = wrapper
+        self.write_settings(previous)
+        self.backup.write_text(json.dumps(dict(settings_path=str(self.settings),wrapper_command=wrapper,
+                                               original_command=self.original_command,settings=original)))
+        updated = self.install()
+        self.assertEqual(updated["hooks"]["StopFailure"][0],original["hooks"]["StopFailure"][0])
+        added = updated["hooks"]["StopFailure"][1]
+        self.assertEqual(added["matcher"],"^(rate_limit|max_output_tokens)$")
+        self.assertEqual(added["hooks"][0]["command"],wrapper)
+        self.assertEqual(self.install(),updated)
+        self.assertEqual(self.run_helper("--uninstall").returncode,0)
+        self.assertEqual(json.loads(self.settings.read_text()),original)
+
+    def test_retry_after_recording_ownership_finishes_settings_update(self):
+        original = copy.deepcopy(self.original)
+        original["hooks"]["PreCompact"] = [{"hooks": [{"type":"command","command":self.original_command}]}]
+        self.write_settings(original)
+        updated = self.install()
+        # Emulate the interruption between publishing the ledger and settings.
+        del updated["hooks"]["StopFailure"]
+        self.write_settings(updated)
+        recovered = self.install()
+        self.assertEqual(len(recovered["hooks"]["StopFailure"]),1)
+        self.assertEqual(self.run_helper("--uninstall").returncode,0)
+        self.assertEqual(json.loads(self.settings.read_text()),original)
+
+    def test_uninstall_keeps_user_edits_to_added_failure_group(self):
+        original = copy.deepcopy(self.original)
+        original["hooks"]["PreCompact"] = [{"hooks": [{"type":"command","command":self.original_command}]}]
+        self.write_settings(original)
+        installed = self.install()
+        installed["hooks"]["StopFailure"][0]["hooks"][0]["timeout"] = 30
+        self.write_settings(installed)
+        self.assertEqual(self.run_helper("--uninstall").returncode,0)
+        original["hooks"]["StopFailure"] = installed["hooks"]["StopFailure"]
+        self.assertEqual(json.loads(self.settings.read_text()),original)
+
     def test_direct_and_quoted_bash_commands_are_recognized(self):
         for command in (str(self.peon), shlex.quote(str(self.peon)),
                         "bash " + shlex.quote(str(self.peon)), "/bin/bash " + shlex.quote(str(self.peon))):

@@ -24,7 +24,8 @@ PROBE = r"""
       fields.push({text: ObjC.unwrap(v.stringValue), x: f.origin.x, y: f.origin.y,
         w: f.size.width, h: f.size.height, font: font.pointSize,
         metricHeight: font.ascender - font.descender + font.leading,
-        contentHeight: ink.size.height, rgb: [color.redComponent, color.greenComponent, color.blueComponent]});
+        naturalWidth: v.cell.cellSize.width, contentHeight: ink.size.height,
+        rgb: [color.redComponent, color.greenComponent, color.blueComponent]});
     }
     if (v.isKindOfClass($.NSImageView)) {
       var imageFrame = v.convertRectToView(v.bounds, card);
@@ -35,6 +36,7 @@ PROBE = r"""
     for (var i = 0; i < children.count; i++) visit(children.objectAtIndex(i));
   }
   visit(win.contentView);
+  var stroke = progress ? $.NSColor.colorWithCGColor(progress.strokeColor).colorUsingColorSpace($.NSColorSpace.sRGBColorSpace) : null;
   var report = {fields: fields, icons: icons, width: card.bounds.size.width, height: card.bounds.size.height, scale: S,
     slot: slotLease.slot, dismissName: dismissName, source: sourceText,
     headlineFont: titleFont.pointSize, isDark: isDark, panelKey: !!win.isKeyWindow,
@@ -44,7 +46,7 @@ PROBE = r"""
     increaseContrast: typeof increaseContrast === 'undefined' ? false : increaseContrast,
     reduceMotion: typeof reduceMotion === 'undefined' ? false : reduceMotion,
     progress: progress ? {strokeEnd: progress.strokeEnd, width: progress.lineWidth,
-      alpha: $.CGColorGetAlpha(progress.strokeColor)} : null};
+      rgb: [stroke.redComponent, stroke.greenComponent, stroke.blueComponent], alpha: $.CGColorGetAlpha(progress.strokeColor)} : null};
   $(JSON.stringify(report)).writeToFileAtomicallyEncodingError($(envStr('FROST_TEST_REPORT')), true, 4, null);
   function finalReport() {
     if (envStr('FROST_TEST_LAST_REPORT')) {
@@ -71,7 +73,7 @@ MOTION_PROBE = r"""
     samples.push({event: event || 'tick', t: $.NSProcessInfo.processInfo.systemUptime - anim.born,
       alpha: win.alphaValue, y: win.frame.origin.y, fd: slotLease.fd,
       expired: !!anim.expired, closing: anim.closingAt !== null,
-      remaining: progress ? progress.strokeEnd : null,
+      remaining: progress ? progress.strokeEnd : null, tickInterval: tickInterval,
       ack: !!$.NSFileManager.defaultManager.fileExistsAtPath($(envStr('PEON_FROST_ACK_PATH')))});
   }
   var originalClose = closeOverlay;
@@ -104,6 +106,8 @@ CASES = [
     ('claude-light', 'Claude', 'light', 'grain', TITLE, None),
     ('claude-dark', 'Claude', 'dark', 'doodles', TITLE, None),
     ('word-emoji', 'Codex', 'dark', 'grain', 'Antidisestablishmentarianism' * 4 + ' 👩🏽‍💻✨', None),
+    ('short-title', 'Codex', 'dark', 'doodles', 'Check audio sync', None),
+    ('cjk-title', 'Claude', 'dark', 'doodles', '最新のプロジェクトの字幕を確認して正しいタイミングで配置する', None),
     ('missing-metadata', None, 'light', 'none', '', None),
     ('reduce-transparency', 'Codex', 'dark', 'contours', TITLE, 'ReduceTransparency'),
     ('increase-contrast', 'Claude', 'light', 'doodles', TITLE, 'IncreaseContrast'),
@@ -112,6 +116,9 @@ CASES = [
     ('repeated-completion', 'Codex', 'dark', 'none', TITLE, None),
     ('duration-codex', 'Codex', 'dark', 'doodles', TITLE, None),
     ('duration-claude', 'Claude', 'light', 'doodles', TITLE, None),
+    ('question', 'Claude', 'dark', 'doodles', TITLE, None),
+    ('rate-limit', 'Claude', 'dark', 'doodles', TITLE, None),
+    ('output-limit', 'Claude', 'light', 'doodles', TITLE, None),
     ('duration-input', 'Claude', 'dark', 'doodles', TITLE, None),
 ]
 
@@ -181,6 +188,7 @@ class NativeUI(unittest.TestCase):
                     metadata['duration_seconds'] = 134.4
                     settings = json.loads((root / 'frost.json').read_text())
                     settings['scale'] = 1.1
+                    settings['accents'] = {platform: [.22, .53, .75]}
                     (root / 'frost.json').write_text(json.dumps(settings))
                 (root / '.label-parts' / (session + '.json')).write_text(json.dumps(metadata))
             source = SOURCE_TEXT
@@ -210,6 +218,11 @@ class NativeUI(unittest.TestCase):
                     'permission' if platform == 'Claude' else 'complete', 'false', '0', 'true']
             if name in ('duration-codex', 'duration-claude'):
                 args[10] = 'complete'
+            if name == 'question':
+                args[10] = 'question'
+            if name in ('rate-limit', 'output-limit'):
+                args[8] = 'Rate limit' if name == 'rate-limit' else 'Output token cap'
+                args[10] = 'limit'
             if name == 'repeated-completion':
                 args[0] = '(100000000000000000000) Codex'
                 sibling_duration = 3.5
@@ -303,6 +316,8 @@ class NativeUI(unittest.TestCase):
         self.assertGreater(sum(platform['rgb']), sum(project['rgb']), 'app name must be more pronounced than project context')
         self.assertTrue(result['icons'], 'real installed app icon must render')
         self.assertGreaterEqual(result['icons'][0]['w'], 26 * result['scale'] - .1)
+        icon = result['icons'][0]
+        self.assertAlmostEqual(icon['y'] + icon['h']/2, platform['y'] + platform['h']/2, delta=.5)
         self.assertTrue(result['progress'], 'timed cards need a visible TTL stroke')
         self.assertGreaterEqual(result['progress']['width'], 1.5 * result['scale'] - .1)
         self.assertGreaterEqual(result['progress']['alpha'], .5, 'TTL stroke must stay legible on the material')
@@ -376,6 +391,7 @@ class NativeUI(unittest.TestCase):
                 self.assertTrue(opening, 'entrance must animate actual native window opacity')
                 settled = [s for s in samples if not s['closing'] and s['alpha'] >= .999]
                 self.assertTrue(settled, 'entrance must settle fully opaque')
+                self.assertTrue(any(s['tickInterval'] >= 1/30 for s in settled))
                 first_ack = next(s for s in samples if s['ack'])
                 self.assertGreaterEqual(first_ack['t'], .17, 'delivery ACK waits for entrance completion')
                 self.assertGreaterEqual(result['ack']['alpha'], .999)
@@ -416,6 +432,7 @@ class NativeUI(unittest.TestCase):
                 self.assertGreater(result['ack']['alpha'], 0)
                 if delay > .18:
                     self.assertGreaterEqual(result['ack']['alpha'], .999)
+                    self.assertEqual(next(s for s in result['samples'] if s['event']=='close-request')['tickInterval'], 0)
                 self.assert_animated_exit_holds_lease(result)
 
     def test_matching_banners_expire_independently(self):
@@ -443,13 +460,36 @@ class NativeUI(unittest.TestCase):
                 if title == TITLE:
                     self.assertEqual(len(headlines), 2, 'long example title should use both available lines')
                 status = next(field for field in result['fields'] if field not in headlines and any(
-                    text in field['text'] for text in ['Response ready', 'Needs approval']))
+                    text in field['text'] for text in ['Response ready', 'Needs approval', 'Input needed', 'Rate limit reached', 'Response length limit', 'Chat details unavailable']))
                 action = next(field for field in result['fields'] if field['text'] in ['Open chat ›', 'Open app ›', 'Dismiss'])
+                if name == 'missing-metadata':
+                    self.assertEqual([f['text'] for f in headlines], ['Response ready'])
+                if name == 'short-title':
+                    self.assertEqual([f['text'] for f in headlines], [title])
+                    title_center = headlines[0]['y'] + headlines[0]['h']/2
+                    self.assertAlmostEqual(title_center, result['height']/2, delta=7*result['scale'])
+                if name == 'cjk-title':
+                    self.assertEqual(''.join(f['text'] for f in headlines), title)
+                for f in headlines + [status, action]:
+                    self.assertLessEqual(f['naturalWidth'], f['w'] + 1, f['text'])
                 self.assertAlmostEqual(status['y'], action['y'], delta=.5)
                 self.assertLessEqual(status['y'] + status['h'], min(field['y'] for field in headlines),
                                      'status must leave both title lines clear')
                 self.assertTrue(all(field['font'] < result['headlineFont'] for field in result['fields']
                                     if field not in headlines and field['text'] != '×'))
+            if platform == 'Claude' and name != 'duration-claude':
+                with self.subTest(case=name, check='action-countdown-matches-status'):
+                    for actual, expected in zip(result['progress']['rgb'], status['rgb']):
+                        self.assertAlmostEqual(actual, expected, delta=.01)
+                    self.assertGreaterEqual(result['progress']['alpha'], .85)
+            elif name in ('duration-codex', 'duration-claude'):
+                with self.subTest(case=name, check='completion-countdown-keeps-app-accent'):
+                    for actual, expected in zip(result['progress']['rgb'], [.22, .53, .75]):
+                        self.assertAlmostEqual(actual, expected, delta=.01)
+                    self.assertAlmostEqual(result['progress']['alpha'], .65, delta=.01)
+            elif platform == 'Codex' and not accessibility:
+                for actual, expected in zip(result['progress']['rgb'], status['rgb']):
+                    self.assertAlmostEqual(actual, expected, delta=.01)
             with self.subTest(case=name, check='native-font-bounds-and-nonoverlap'):
                 fields = result['fields']
                 self.assertTrue(fields)
@@ -465,6 +505,10 @@ class NativeUI(unittest.TestCase):
                         self.assertFalse(overlap_x > .5 and overlap_y > .5, (a['text'], b['text']))
             with self.subTest(case=name, check='patterns-and-accessibility'):
                 self.assertEqual(result['pattern'], 'none' if accessibility else pattern)
+            if name in ('rate-limit', 'output-limit'):
+                expected = 'Rate limit reached' if name == 'rate-limit' else 'Response length limit'
+                self.assertIn(expected, status['text'])
+                self.assertNotIn('Output token cap', [field['text'] for field in result['fields']])
             if name.startswith('duration-'):
                 with self.subTest(case=name, check='completion-duration'):
                     texts = [field['text'] for field in result['fields']]
@@ -472,10 +516,15 @@ class NativeUI(unittest.TestCase):
                         self.assertFalse(any(text.startswith('Took ') for text in texts))
                     else:
                         self.assertIn('Took 2m 14s', texts)
+                        elapsed = next(f for f in result['fields'] if f['text']=='Took 2m 14s')
+                        self.assertGreater(elapsed['y'], max(f['y'] for f in headlines))
+                        self.assertGreaterEqual(elapsed['w'], elapsed['naturalWidth'] + 2)
                         self.assertNotIn('Sanitized local preview with useful detail', texts)
             if not accessibility:
                 with self.subTest(case=name, check='supporting-text-theme'):
                     header = next(f for f in result['fields'] if f['text'] == result['source'].split(' · ')[0])
+                    icon = result['icons'][0]
+                    self.assertAlmostEqual(icon['y'] + icon['h']/2, header['y'] + header['h']/2, delta=.5)
                     brightness = sum(header['rgb']) / 3
                     if appearance == 'dark':
                         self.assertGreater(brightness, .5)

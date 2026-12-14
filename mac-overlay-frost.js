@@ -20,9 +20,8 @@
 //      PEON_FROST_DEBUG=1           log geometry/decisions to stderr
 //      PEON_FROST_SNAPSHOT=/p.png   also write the rendered card to a PNG
 //
-// Text comes structured from the sidecar written by ./peon-label.sh
-// ($PEON_DIR/.label-parts/<session_id>.json → platform/project/chat) and falls
-// back to parsing the message "Platform project - chat".
+// Owned delivery supplies per-event metadata. Stock Peon uses peon-label.sh's
+// session sidecar, then the plain "Platform project - chat" message.
 
 ObjC.import('Cocoa');
 ObjC.import('QuartzCore');
@@ -121,6 +120,45 @@ function frostHeadline(platform, project, chat, message, status) {
   return !text || text.toLowerCase() === String(platform || '').toLowerCase() || text === 'peon-ping' ? status : text;
 }
 
+// Fit two lines using actual font metrics. Prefer word boundaries, but let
+// identifiers and scripts without spaces continue across the line break.
+function frostTitleLines(text, width, measure) {
+  text = text.trim().replace(/\s+/g, ' ');
+  if (measure(text) <= width) return [text];
+  var chunks = typeof Intl.Segmenter === 'function'
+    ? Array.from(new Intl.Segmenter(undefined, {granularity: 'grapheme'}).segment(text), function(part) { return part.segment; })
+    : Array.from(text);
+  function prefix(parts, suffix, limit) {
+    var lo = 0, hi = parts.length;
+    while (lo < hi) {
+      var mid = Math.ceil((lo + hi) / 2);
+      if (measure(parts.slice(0, mid).join('') + suffix) <= limit) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
+  var fit = Math.max(1, prefix(chunks, '', width));
+  var split = chunks.lastIndexOf(' ', fit);
+  if (split <= 0 || measure(chunks.slice(split + 1).join('').split(' ')[0]) > width) split = fit;
+  var first = chunks.slice(0, split).join('').trim();
+  var rest = chunks.slice(split);
+  if (rest[0] === ' ') rest.shift();
+  var second = rest.join('');
+  if (measure(second) > width) {
+    second = rest.slice(0, prefix(rest, '…', width)).join('').trim() + '…';
+  } else if (chunks[split] === ' ' && measure(second) < width * .5) {
+    // Balance a short tail without hiding words that would otherwise fit.
+    var midpoint = prefix(chunks, '', measure(text) * .5);
+    var before = chunks.lastIndexOf(' ', midpoint), after = chunks.indexOf(' ', midpoint);
+    var boundary = (before > 0 && midpoint - before < after - midpoint) ? before : after;
+    if (boundary > 0 && boundary < split && measure(chunks.slice(boundary + 1).join('')) <= width) {
+      first = chunks.slice(0, boundary).join('');
+      second = chunks.slice(boundary + 1).join('');
+    }
+  }
+  return [first, second];
+}
+
 function frostDurationLabel(seconds) {
   if (typeof seconds !== 'number' || !isFinite(seconds) || seconds < 0) return '';
   if (seconds < 1) return 'Took <1s';
@@ -164,7 +202,7 @@ function run(argv) {
   var color     = argv[1] || 'blue';
   var slot      = parseInt(argv[3], 10) || 0;
   var dismiss   = argv[4] !== undefined && argv[4] !== '' ? parseFloat(argv[4]) : 5;
-  if (isNaN(dismiss)) dismiss = 5;
+  if (!isFinite(dismiss) || dismiss < 0) dismiss = 5;
   // Fields after the fixed head are located relative to the position token,
   // which notify.sh always passes and which is always one of six known values.
   // That keeps the theme working if upstream inserts an argument.
@@ -201,7 +239,7 @@ function run(argv) {
   function setting(envName, key, dflt) { var v = envStr(envName); if (v) return v; if (cfg[key] !== undefined && cfg[key] !== null && cfg[key] !== '') return String(cfg[key]); return dflt; }
   var S = parseFloat(setting('PEON_FROST_SCALE', 'scale', '1')) || 1;
 
-  // ── Structured text: sidecar first, message parse second ──
+  // ── Structured text: owned metadata or legacy sidecar, then plain message ──
   var count = 1;
   var m = message.match(/^\((\d+)\)\s+(.*)$/);
   if (m) { count = parseInt(m[1], 10) || 1; message = m[2]; }
@@ -237,13 +275,19 @@ function run(argv) {
     attention:  { text: 'Attention',      tone: 'red'     }
   };
   var st = STATUS[typeKey] || STATUS.complete;
-  var statusGlyph = { complete: '✓', permission: '!', question: '?', idle: 'Ⅱ', limit: '!', attention: '!' };
-  var chipText = (statusGlyph[typeKey] || '✓') + '  ' + st.text + (count > 1 ? '  ×' + count : '');
+  if (typeKey === 'limit' && (subtitle === 'Rate limit' || subtitle === 'Output token cap')) {
+    st = {text: subtitle === 'Rate limit' ? 'Rate limit reached' : 'Response length limit', tone: 'red'};
+    subtitle = '';
+  }
+  var statusGlyph = { complete: 'checkmark.circle.fill', permission: 'hand.raised.fill', question: 'questionmark.circle.fill',
+    idle: 'pause.circle.fill', limit: 'exclamationmark.triangle.fill', attention: 'exclamationmark.circle.fill' };
+  var chipText = st.text + (count > 1 ? '  ×' + count : '');
 
   var GENERIC = { 'done':1, 'complete':1, 'completed':1, 'task complete':1, 'needs approval':1,
                   'approval needed':1, 'waiting':1, 'idle':1, 'standing by':1, 'limit reached':1,
                   'input required':1, 'input needed':1, 'error':1, 'needs input':1 };
-  var detail = (typeKey === 'complete' ? frostDurationLabel(durationSeconds) : '') || subtitle.trim();
+  var timeLabel = typeKey === 'complete' ? frostDurationLabel(durationSeconds) : '';
+  var detail = timeLabel ? '' : subtitle.trim();
   if (GENERIC[detail.toLowerCase()] || detail.toLowerCase() === st.text.toLowerCase()) detail = '';
 
   // Platform accent
@@ -363,7 +407,6 @@ function run(argv) {
   // it (EXC_ARM_PAC_FAIL in CFRetain, surfaced as SIGKILL).
   function cg(r, g, b, a) { return $.CGColorCreateSRGB(r, g, b, a); }
   var accentColor = rgba(accent[0], accent[1], accent[2], 1.0);
-  var accentCG = cg(accent[0], accent[1], accent[2], 1.0);
 
   // ── Card: shadow container → vibrancy (or solid fallback) ──
   var cardRect = $.NSMakeRect(shadowPad, shadowPad, cardW, cardH);
@@ -400,13 +443,13 @@ function run(argv) {
 
   // Let the native behind-window blur show through the background wash.
   // Text, icons, and controls stay fully opaque on the separate card view.
-  var neutralFill = isDark ? rgba(0.14, 0.15, 0.17, plainSurface ? 1 : 0.62)
-    : rgba(0.98, 0.985, 0.99, plainSurface ? 1 : 0.74);
+  var neutralFill = isDark ? rgba(0.085, 0.095, 0.135, plainSurface ? 1 : 0.74)
+    : rgba(0.978, 0.985, 1, plainSurface ? 1 : 0.78);
   var washGradient = null;
   if (tintName && !plainSurface) {
     var tc = tintPalette[tintName];
     washGradient = $.NSGradient.alloc.initWithStartingColorEndingColor(
-      rgba(tc[0], tc[1], tc[2], isDark ? 0.34 : 0.26), rgba(tc[0], tc[1], tc[2], 0));
+      rgba(tc[0], tc[1], tc[2], isDark ? 0.54 : 0.40), rgba(tc[0], tc[1], tc[2], 0));
   }
   // Inherit drawRect: type encoding; explicit struct types mismatch on macOS 26.
   ObjC.registerSubclass({ name: 'FrostWash', superclass: 'NSView', methods: {
@@ -416,8 +459,10 @@ function run(argv) {
       path.addClip;
       neutralFill.setFill; path.fill;
       if (washGradient) {
-        var center = $.NSMakePoint(cardW - 20 * S, cardH);
-        washGradient.drawFromCenterRadiusToCenterRadiusOptions(center, 0, center, 330 * S, 0);
+        var center = $.NSMakePoint(cardW - 28 * S, cardH + 14 * S);
+        washGradient.drawFromCenterRadiusToCenterRadiusOptions(center, 0, center, 310 * S, 0);
+        center = $.NSMakePoint(8 * S, -42 * S);
+        washGradient.drawFromCenterRadiusToCenterRadiusOptions(center, 0, center, 168 * S, 0);
       }
       // Family is selected once above; redraws never reshuffle the decoration.
       if (patternName !== 'none') {
@@ -439,9 +484,9 @@ function run(argv) {
             var mx = motifs[motif][0]*S, my = motifs[motif][1]*S;
             // Keep the dense arrangement, with stronger ink near the edge and
             // a gentle fade through the text area rather than a wallpaper wash.
-            var edge = Math.max(0, 1 - Math.min(mx, cardW-mx, my, cardH-my)/(44*S));
+            var edge = Math.max(0, 1 - Math.min(mx, cardW-mx, my, cardH-my)/(46*S));
             rgba(lift + ink[0]*mix, lift + ink[1]*mix, lift + ink[2]*mix,
-              (isDark ? 0.025 : 0.018) + edge * (isDark ? 0.11 : 0.085)).setStroke;
+              (isDark ? 0.026 : 0.022) + edge * (isDark ? 0.092 : 0.08)).setStroke;
             texture = $.NSBezierPath.bezierPath;
             texture.setLineWidth(0.85 * S);
             if (motif % 4 === 0) {
@@ -507,26 +552,12 @@ function run(argv) {
     tf.cell.setLineBreakMode(4); // truncate tail
     return tf;
   }
-  function measureSize(text, font) {
-    var t = $.NSTextField.alloc.initWithFrame($.NSMakeRect(0, 0, 2000, 40));
-    t.setFont(font); t.setBezeled(false); t.setStringValue($(text)); t.sizeToFit;
-    return { w: t.frame.size.width, h: t.frame.size.height };
-  }
-  function measure(text, font) { return measureSize(text, font).w; }
-  function wrap(text, font, maxW, maxLines) {
-    var words = text.split(/\s+/), lines = [], cur = '';
-    for (var i = 0; i < words.length; i++) {
-      var test = cur ? cur + ' ' + words[i] : words[i];
-      if (measure(test, font) > maxW && cur) { lines.push(cur); cur = words[i]; } else { cur = test; }
-    }
-    if (cur) lines.push(cur);
-    if (lines.length > maxLines) {
-      lines = lines.slice(0, maxLines);
-      var last = lines[maxLines - 1] + '…';
-      while (measure(last, font) > maxW && last.length > 2) last = last.slice(0, -2) + '…';
-      lines[maxLines - 1] = last;
-    }
-    return lines;
+  var ruler = label('', 0, 0, 2000, 40, sysFont(12, $.NSFontWeightRegular), $.NSColor.labelColor, 'left');
+  function measure(text, font) {
+    ruler.setFont(font);
+    ruler.setStringValue($(text));
+    // Allow for NSTextField's focus inset and fractional backing pixels.
+    return Math.ceil(ruler.cell.cellSize.width) + 3;
   }
 
   var labelColor = $.NSColor.labelColor;
@@ -537,13 +568,14 @@ function run(argv) {
   var innerW = cardW - pad * 2;
 
   // ── Header: native app icon + quiet platform/project context ──
-  var rowY = cardH - pad - 18 * S;
+  var headerCenter = cardH - pad - 10.5 * S;
+  var headerHeight = 17 * S, headerY = headerCenter - headerHeight / 2;
   var closeSize = 22 * S;
   var rightEdge = cardW - pad + 4 * S;
   if (showClose) rightEdge -= closeSize;
 
   var iconSize = 26 * S;
-  var iconX = pad, iconY = cardH - pad - iconSize;
+  var iconX = pad, iconY = headerCenter - iconSize / 2;
   var appIcon = null;
   try {
     var iconBundle = PLATFORM_BUNDLE[platform] || targetBundle;
@@ -559,55 +591,88 @@ function run(argv) {
     card.addSubview(label(platform ? platform.charAt(0) : '•', iconX, iconY + 2 * S, iconSize, 24 * S,
       sysFont(18, $.NSFontWeightSemibold), accentColor, 'center'));
   }
-  var headerX = pad + 34 * S, headerW = Math.max(0, rightEdge - headerX - 8 * S);
+  // Keep symbol sizing consistent across Mac system fonts. The adjacent
+  // label or button carries the accessible name, even on older systems.
+  function symbol(name, x, y, size, tint) {
+    try {
+      var icon = $.NSImage.imageWithSystemSymbolNameAccessibilityDescription($(name), $(''));
+      if (!icon || icon.isNil()) return false;
+      var view = $.NSImageView.alloc.initWithFrame($.NSMakeRect(x, y, size, size));
+      view.setImage(icon);
+      view.setImageScaling($.NSImageScaleProportionallyUpOrDown);
+      view.setContentTintColor(tint);
+      view.setAccessibilityElement(false);
+      card.addSubview(view);
+      return true;
+    } catch (e) { dlog('symbol unavailable: ' + e); return false; }
+  }
+  var headerX = pad + 31 * S, headerW = Math.max(0, rightEdge - headerX - 8 * S);
+  if (timeLabel) {
+    var timeFont = sysFont(11.5, $.NSFontWeightRegular), timeWidth = measure(timeLabel, timeFont) + 3 * S;
+    var timeX = headerX + headerW - timeWidth;
+    card.addSubview(label(timeLabel, timeX, headerY - S, timeWidth, headerHeight, timeFont, secondary, 'right'));
+    headerW -= timeWidth + 12 * S;
+  }
   var platformText = platform || 'Peon';
-  var sourceText = platformText + (chat && project ? ' · ' + project : '');
-  var appFont = sysFont(12.5, $.NSFontWeightSemibold);
+  var showProject = chat && project && project !== chat && project !== platformText + ' chat';
+  var sourceText = platformText + (showProject ? ' · ' + project : '');
+  var appFont = sysFont(13, $.NSFontWeightSemibold);
   var appW = Math.min(measure(platformText, appFont), headerW);
   var appColor = increaseContrast ? labelColor : isDark ? rgba(0.90, 0.92, 0.95, 1) : rgba(0.22, 0.24, 0.28, 1);
-  card.addSubview(label(platformText, headerX, rowY + 1 * S, appW, 17 * S, appFont, appColor, 'left'));
-  if (chat && project) card.addSubview(label(' · ' + project, headerX + appW, rowY + 1 * S,
-    Math.max(0, headerW - appW), 17 * S, sysFont(12, $.NSFontWeightRegular), secondary, 'left'));
+  card.addSubview(label(platformText, headerX, headerY, appW, headerHeight, appFont, appColor, 'left'));
+  if (showProject) card.addSubview(label(' · ' + project, headerX + appW, headerY,
+    Math.max(0, headerW - appW), headerHeight, sysFont(12, $.NSFontWeightRegular), secondary, 'left'));
 
   // ── Headline: chat title (≤ 2 lines), or project when unnamed ──
   // Designed for the shared 128 pt card. The footer stays clear even at 2 lines.
   var titleFont = sysFont(18.5, $.NSFontWeightSemibold);
   var titleText = frostHeadline(platform, project, chat, message, st.text);
-  if (!chat && !project && !detail) detail = 'Chat details unavailable';
-  var titleLines = wrap(titleText, titleFont, innerW, 2);
-  var lineH = 23 * S, titleTop = cardH - pad - 28 * S;
+  var eventHeadline = !chat && !project && titleText === st.text;
+  if (eventHeadline) chipText = 'Chat details unavailable';
+  var titleLines = frostTitleLines(titleText, innerW, function(value) { return measure(value, titleFont); });
+  var lineH = 23 * S, titleTop = cardH - pad - 27 * S;
+  if (titleLines.length === 1) titleTop -= lineH / 2;
   for (var li = 0; li < titleLines.length; li++) {
     card.addSubview(label(titleLines[li], pad, titleTop - lineH * (li + 1), innerW, lineH, titleFont, labelColor, 'left'));
   }
 
   // ── Footer: colored status, optional detail, and a clear destination ──
   var footFont = sysFont(11.5, $.NSFontWeightRegular);
-  var footY = 12 * S;
+  var footY = 14 * S;
   var hint = clickURL && !clickCommand ? 'Open chat ›' : canFocus ? 'Open app ›' : 'Dismiss';
   var hintFont = sysFont(11.5, $.NSFontWeightMedium);
   var hintW = measure(hint, hintFont) + 4 * S;
   card.addSubview(label(hint, cardW - pad - hintW, footY, hintW, 16 * S, hintFont, secondary, 'right'));
   var statusColor = secondary;
-  if (st.tone === 'green') statusColor = isDark ? rgba(0.58, 0.81, 0.67, 1) : rgba(0.16, 0.44, 0.27, 1);
-  else if (st.tone === 'amber') statusColor = isDark ? rgba(0.88, 0.74, 0.47, 1) : rgba(0.54, 0.35, 0.07, 1);
+  if (st.tone === 'green') statusColor = isDark ? rgba(0.54, 0.88, 0.74, 1) : rgba(0.045, 0.425, 0.30, 1);
+  else if (st.tone === 'amber') statusColor = isDark ? rgba(1, 0.79, 0.48, 1) : rgba(0.54, 0.32, 0.04, 1);
   else if (st.tone === 'red') statusColor = isDark ? rgba(0.96, 0.62, 0.60, 1) : rgba(0.70, 0.20, 0.18, 1);
-  if (increaseContrast) statusColor = labelColor;
-  var statusW = Math.min(measure(chipText, hintFont), innerW - hintW - 12 * S);
-  var statusLabel = label(chipText, pad, footY, statusW, 16 * S, hintFont, statusColor, 'left');
+  // A CALayer keeps a fixed CGColor; resolve high contrast against this panel.
+  if (increaseContrast) statusColor = isDark ? rgba(1, 1, 1, 1) : rgba(0, 0, 0, 1);
+  var statusX = pad;
+  if (!eventHeadline) {
+    if (symbol(statusGlyph[typeKey] || statusGlyph.complete, pad + S, footY + 0.5*S, 15*S, statusColor)) statusX += 19*S;
+    else chipText = ({complete:'✓', question:'?', idle:'Ⅱ'}[typeKey] || '!') + '  ' + chipText;
+  }
+  var statusW = Math.min(measure(chipText, hintFont), innerW - hintW - 32 * S);
+  var statusLabel = label(chipText, statusX, footY, statusW, 16 * S, hintFont, eventHeadline ? secondary : statusColor, 'left');
   statusLabel.setAccessibilityLabel($(chipText));
   card.addSubview(statusLabel);
   if (detail && detail !== titleText) {
-    var detailX = pad + statusW + 14 * S;
+    var detailX = statusX + statusW + 14 * S;
     var detailW = Math.max(0, cardW - pad - hintW - 12 * S - detailX);
-    if (detailW >= 100 * S) card.addSubview(label(detail, detailX, footY, detailW, 16 * S, footFont, secondary, 'left'));
+    if (detailW >= 88 * S) {
+      card.addSubview(label('·', detailX - 14*S, footY, 14*S, 16*S, footFont, tertiary, 'center'));
+      card.addSubview(label(detail, detailX, footY, detailW, 16 * S, footFont, secondary, 'left'));
+    }
   }
 
   // ── Progress line (drains toward dismiss) ──
   var progress = null;
   if (dismiss > 0) {
     var pth = $.CGPathCreateMutable();
-    $.CGPathMoveToPoint(pth, null, cardW - pad, 5 * S);
-    $.CGPathAddLineToPoint(pth, null, pad, 5 * S);
+    $.CGPathMoveToPoint(pth, null, pad + 2 * S, 7 * S);
+    $.CGPathAddLineToPoint(pth, null, cardW - pad - 2 * S, 7 * S);
     var track = $.CAShapeLayer.layer;
     track.setPath(pth); track.setFillColor(null);
     track.setStrokeColor(isDark ? cg(1, 1, 1, 0.10) : cg(0, 0, 0, 0.08));
@@ -615,7 +680,11 @@ function run(argv) {
     card.layer.addSublayer(track);
     progress = $.CAShapeLayer.layer;
     progress.setPath(pth); progress.setFillColor(null);
-    progress.setStrokeColor(cg(accent[0], accent[1], accent[2], 0.65));
+    var actionCue = st.tone === 'amber' || st.tone === 'red';
+    var strokeColor = actionCue || increaseContrast || (st.tone === 'green' && !(cfg.accents && cfg.accents[platform]))
+      ? statusColor : accentColor;
+    progress.setStrokeColor(cg(strokeColor.redComponent, strokeColor.greenComponent,
+      strokeColor.blueComponent, actionCue ? 1 : 0.65));
     progress.setLineWidth(1.5 * S); progress.setLineCap('round'); progress.setStrokeEnd(1.0);
     card.layer.addSublayer(progress);
   }
@@ -670,6 +739,7 @@ function run(argv) {
     // Set the guard before broadcasting, because our own observer also receives it.
     if (broadcast !== false) $.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObject($(dismissName), $.NSString.string);
     if (anim.expired) finishClose();
+    else setTickRate(frameInterval);
   }
   ObjC.registerSubclass({
     name: 'FrostHandler', superclass: 'NSObject',
@@ -708,7 +778,9 @@ function run(argv) {
           frostCountdownTick(anim, now, hovered);
           if (progress) progress.setStrokeEnd(Math.max(0, 1 - anim.elapsed / anim.duration));
           var enter = Math.min(1, Math.max(0, (now - anim.born) / enterDuration));
-          var arrive = 1 - Math.pow(1 - enter, 3);
+          // Leave enough movement after AppKit draws the first frame, even
+          // when the first tick is delayed by a busy display.
+          var arrive = enter * enter * (3 - 2 * enter);
           var fade = Math.max(0, 1 - anim.remaining / exitDuration);
           fade *= fade;
           alpha = Math.min(arrive, 1 - fade);
@@ -722,6 +794,11 @@ function run(argv) {
           anim.offset = offset;
         }
         if (anim.expired) { timer.invalidate; closeOverlay(false); }
+        else if (anim.closingAt === null && enter >= 1) {
+          // The only moving part after entrance is the countdown. Persistent
+          // banners need no animation timer at all until a click or dismissal.
+          setTickRate(!progress ? 0 : anim.remaining > exitDuration + .05 ? 1/30 : frameInterval);
+        }
       }},
       'siblingDismiss:': { types: ['void', ['id']], implementation: function(_n) { closeOverlay(false); }}
     }
@@ -730,14 +807,16 @@ function run(argv) {
 
   var hit = $.NSButton.alloc.initWithFrame($.NSMakeRect(0, 0, cardW, cardH));
   hit.setTitle($('')); hit.setBordered(false); hit.setTransparent(true);
-  hit.setAccessibilityLabel($(clickURL && !clickCommand ? 'Open ' + platform + ' chat' : canFocus ? 'Focus ' + (platform || 'application') : 'Dismiss notification'));
+  var actionLabel = clickURL && !clickCommand ? 'Open ' + platform + ' chat' : canFocus ? 'Focus ' + (platform || 'application') : 'Dismiss notification';
+  hit.setAccessibilityLabel($([actionLabel, titleText, sourceText, chipText, timeLabel || detail].filter(Boolean).join(', ')));
+  if (titleLines[titleLines.length - 1].endsWith('…')) hit.setToolTip($(titleText));
   hit.setTarget(handler); hit.setAction(canFocus ? 'focusAndClose:' : 'justClose:');
   card.addSubview(hit);
 
   if (showClose) {
-    var xX = cardW - pad - closeSize + 6 * S, xY = cardH - pad - closeSize + 6 * S;
-    var xl = label('×', xX, xY, closeSize, closeSize, $.NSFont.systemFontOfSizeWeight(17 * S, $.NSFontWeightRegular), tertiary, 'center');
-    card.addSubview(xl);
+    var xX = cardW - pad - closeSize + 3 * S, xY = headerCenter - closeSize / 2;
+    if (!symbol('xmark', xX + 4*S, xY + 4*S, 14*S, secondary))
+      card.addSubview(label('×', xX, xY, closeSize, closeSize, sysFont(17, $.NSFontWeightRegular), secondary, 'center'));
     var xb = $.NSButton.alloc.initWithFrame($.NSMakeRect(xX - 6 * S, xY - 6 * S, closeSize + 12 * S, closeSize + 12 * S));
     xb.setTitle($('')); xb.setBordered(false); xb.setTransparent(true);
     xb.setAccessibilityLabel($('Dismiss notification'));
@@ -755,7 +834,15 @@ function run(argv) {
   win.orderFrontRegardless;
   // Drive nonactivating panels directly: the animator proxy can stall at alpha 0.
   var frameInterval = dismiss > 0 ? Math.min(1 / 60, dismiss / 6) : 1 / 60;
-  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(frameInterval, handler, 'tick:', null, true);
+  var tickTimer, tickInterval;
+  function setTickRate(interval) {
+    if (interval === tickInterval) return;
+    if (tickTimer) tickTimer.invalidate;
+    tickInterval = interval;
+    tickTimer = interval ? $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(
+      interval, handler, 'tick:', null, true) : null;
+  }
+  setTickRate(frameInterval);
   if (envStr('PEON_FROST_ACK_PATH') && envStr('PEON_FROST_ATTEMPT'))
     $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(Math.min(0.05, enterDuration / 2), handler, 'acknowledge:', null, true);
   // PEON_FROST_SNAPSHOT=/path.png writes the rendered card (minus the live blur)

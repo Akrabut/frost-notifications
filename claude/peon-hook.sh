@@ -33,6 +33,12 @@ def suppress(event_name, reason):
         print("peon-claude: suppressed " + event_name + " (" + reason + ")", file=sys.stderr)
     sys.exit(0)
 
+# Both stock Peon and older Frost dispatchers classify compaction as a limit.
+# An idle reminder after a response also requires no action from the user.
+if event in ("PreCompact", "PostCompact"):
+    suppress(event, "context maintenance")
+if event == "Notification" and payload.get("notification_type") == "idle_prompt":
+    suppress(event, "idle reminder")
 if event == "SubagentStop":
     suppress("SubagentStop", "child agent")
 if event == "Stop":
