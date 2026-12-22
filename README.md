@@ -64,6 +64,10 @@ bash install.sh --doctor
 
 The doctor opens no windows. `bash install.sh --doctor --render` explicitly shows a short visual preview. A successful process exit cannot prove click-to-chat navigation; test that with a real banner.
 
+### Updating from v0.2.0
+
+Run `git pull --ff-only` in the checkout you installed from, then `bash install.sh --doctor`. The next delivery worker picks up the Claude approval fix. Your existing hooks and settings stay in place.
+
 ### Updating from v0.1.0
 
 Update the checkout you installed from with `git pull --ff-only`. The linked renderer and dispatcher pick up the changes on the next launch. If you use the Claude bridge, rerun `python3 claude/install-hook.py` to pick up the limit hook, using the same settings path and environment as before. Run `bash install.sh --doctor` to check the installation.
@@ -127,6 +131,7 @@ Delivery runs on demand. A later eligible hook or `resume` recovers queued work.
 Frost reads local chat metadata to resolve names and navigation. An unnamed chat can use a shortened opening-prompt label. Labels, links, pending records, and recent history remain on your machine. Debug logs and screenshots can contain chat text: see [privacy and stored data](docs/privacy.md) before sharing diagnostics.
 
 - **Response ready** means the main turn ended. Frost waits briefly for Claude to settle and checks activity in the same chat when available. Reported ongoing work, compaction, and idle reminders stay quiet. A chat can still resume after an alert has sounded.
+- **Needs approval** uses the live Claude session when shared delivery is enabled. Frost checks whether the same chat is waiting for permission, so automatic denials stay quiet. If the live status is unavailable, Frost falls back to the hook and a false alert is still possible. Questions continue to show **Input needed**.
 - Claude duration runs from the observed prompt to the final response, including waits. Codex uses the exact completed turn in its local history index or a matching completion in the verified session log. Missing or invalid timing stays hidden. Time spent waiting for a banner slot is excluded.
 - Saved names take priority. Codex can show a generated UI name that has not been saved; its local description fallback may differ. Unknown chats never borrow another chat's label.
 - Chat navigation depends on private app metadata and routes; app upgrades can require adjustments. CLI-only or ambiguous sessions may open the app instead of a chat.

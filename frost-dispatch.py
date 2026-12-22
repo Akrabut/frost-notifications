@@ -95,8 +95,31 @@ def claude_activity(path, sid):
     changed = state.get('statusUpdatedAt')
     if (state.get('sessionId') == sid and state.get('status') in ('busy', 'waiting', 'idle')
             and valid_duration(changed) and changed > 0):
-        return state['status'], changed / 1000
-    return None, 0
+        return state['status'], changed / 1000, state.get('waitingFor')
+    return None, 0, None
+
+
+def permission_wait(activity):
+    """Return the wait start time, 0 for no approval, or None for unknown activity."""
+    status, changed, reason = activity
+    if status is None:
+        return None
+    if status == 'waiting' and reason in (None, 'permission prompt', 'sandbox request'):
+        return changed
+    return 0
+
+
+def claude_permission_wait(sid):
+    # PermissionRequest can precede the desktop's prompt or an automatic denial.
+    # Give only ambiguous busy/idle states a short grace period, outside SQLite.
+    path = claude_registry_file(sid)
+    activity = claude_activity(path, sid)
+    for _ in range(3):
+        if activity[0] not in ('busy', 'idle'):
+            break
+        time.sleep(.06)
+        activity = claude_activity(path, sid)
+    return permission_wait(activity)
 
 
 def chat_url(platform, session, value):
@@ -298,8 +321,11 @@ class Delivery:
         now=time.time() if now is None else now
         sid=str(payload.get('session_id') or '')
         if not sid or platform not in BUNDLES:return False
-        session=self.observe(payload,now,platform)
         event=payload.get('hook_event_name')
+        # Only mark a Claude approval as pending after checking the live prompt.
+        approval = platform == 'Claude' and event == 'PermissionRequest' and payload.get('tool_name') != 'AskUserQuestion'
+        if not approval:
+            session=self.observe(payload,now,platform)
         definition=EVENTS.get(event)
         if platform == 'Claude':
             if event in ('PreCompact','PostCompact') or (event == 'Notification' and payload.get('notification_type') == 'idle_prompt'):
@@ -319,6 +345,12 @@ class Delivery:
         config_path=self.config_path(cwd)
         cfg=read_json(config_path)
         if not self.compatible(cfg,cwd,sid):return False
+        wait_started = None
+        if approval:
+            wait_started = claude_permission_wait(sid)
+            if wait_started == 0:
+                return True  # Consume automatic denials without falling back to stock Peon.
+            session=self.observe(payload,now,platform)
         kind,category,priority=definition
         record=dict(session_id=sid,kind=kind,category=category,cwd=cwd,config_path=str(config_path),
                     permission_mode=str(payload.get('permission_mode') or ''),bundle_id=BUNDLES[platform])
@@ -331,6 +363,8 @@ class Delivery:
             record['input_turn'] = session['input_turn']
         if kind == 'permission':
             record['detail'] = APPROVAL_ACTIONS.get(str(payload.get('tool_name')), '')
+            if wait_started is not None:
+                record['permission_wait'] = wait_started
         if kind == 'limit':
             record['detail'] = 'Rate limit' if payload.get('error') == 'rate_limit' else 'Output token cap'
         turn=str(payload.get('turn_id') or '')
@@ -552,7 +586,12 @@ class Delivery:
         # Completions expect no pending input. Requests expect their own turn.
         if session['input_turn'] != record.get('input_turn'):
             return True
-        status, changed = activity or claude_activity(registry, record['session_id'])
+        activity = activity or claude_activity(registry, record['session_id'])
+        if record['platform'] == 'Claude' and record['kind'] == 'permission':
+            # A second wait in the same turn can belong to a different tool.
+            current = permission_wait(activity)
+            return current == 0 or current != record.get('permission_wait', current)
+        status, changed, _ = activity
         if record['kind'] in INPUT_KINDS:
             return changed > accepted and status in ('busy', 'idle')
         return changed > accepted and status in ('busy', 'waiting')
@@ -568,7 +607,7 @@ class Delivery:
                 child.terminate()  # Only a renderer launched and still owned by this worker.
             del self.visible[child]
 
-    def finish_delivery(self, job, ack, record, player_command):
+    def finish_delivery(self, job, ack, record, player_command, *, recovered=False):
         sound = self.acknowledge(job, ack)
         if sound is None:
             return False
@@ -578,6 +617,12 @@ class Delivery:
             if isinstance(ack.get(key), str):
                 self.recent_styles[key] = (self.recent_styles.get(key, []) + [ack[key]])[-4:]
         self.clean_attempt(job['attempt'])
+        if recovered and sound and record['platform'] == 'Claude' and record['kind'] == 'permission':
+            # An earlier worker displayed the banner. Never replay its sound
+            # after Claude has moved on, even if the ACK survived a crash.
+            registry = claude_registry_file(record['session_id'])
+            if self.superseded(record, registry, job['accepted']):
+                return True
         if sound:
             try:
                 self.play(record, player_command)
@@ -607,7 +652,7 @@ class Delivery:
         if job['attempt']:
             old=self.root/(job['attempt']+'.ack.json')
             ack=read_json(old)
-            if ack and self.finish_delivery(job, ack, record, player_command):
+            if ack and self.finish_delivery(job, ack, record, player_command, recovered=True):
                 return True
             # The worker may have died between spawn and PID persistence.
             # Preserve every recent token long enough for its original ACK.

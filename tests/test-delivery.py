@@ -328,6 +328,123 @@ class DeliveryTests(unittest.TestCase):
         state.update(overrides)
         (directory / f'{pid}.json').write_text(json.dumps(state))
 
+    def test_claude_automatic_denials_never_become_pending_input(self):
+        sid = 'claude-running'
+        self.claude_registry(sid, 'busy', time.time()-1200)
+        request = self.event(sid=sid, turn='', event='PermissionRequest', tool_name='Bash',
+                             permission_mode='bypassPermissions')
+        for _ in range(2):
+            self.assertTrue(self.admit(request, platform='Claude'), 'stock Peon must not re-announce it')
+        self.assertFalse(self.render())
+        self.assertEqual(self.delivery.pending(), [])
+        self.assertEqual(self.delivery.history(), [])
+        self.assertFalse((self.root/'renders.jsonl').exists())
+        self.assertFalse((self.root/'sounds.jsonl').exists())
+        with self.delivery.database() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM sessions WHERE input_turn IS NOT NULL').fetchone())
+
+    def test_late_claude_approval_hook_cannot_erase_a_real_completion(self):
+        sid = 'claude-finished'
+        self.claude_registry(sid, 'idle', time.time()-5)
+        self.admit(self.event(sid=sid, turn=''), now=time.time()-3, platform='Claude')
+        self.assertTrue(self.admit(self.event(sid=sid, turn='', event='PermissionRequest'), platform='Claude'))
+        self.assertTrue(self.render())
+        self.assertEqual([r['status'] for r in self.delivery.history()], ['complete'])
+        self.assertEqual(self.delivery.pending(), [])
+
+    def test_claude_genuine_wait_even_in_bypass_mode_still_alerts(self):
+        sid = 'claude-waiting'
+        self.claude_registry(sid, 'waiting', time.time()-1, waitingFor='permission prompt')
+        self.admit(self.event(sid=sid, turn='', event='PermissionRequest', tool_name='Bash',
+                              permission_mode='bypassPermissions'), platform='Claude')
+        self.assertTrue(self.render())
+        self.assertEqual([r['status'] for r in self.delivery.history()], ['permission'])
+        self.assertEqual(len(self.sounds()), 1)
+        self.assertEqual(json.loads((self.root/'renders.jsonl').read_text())['args'][8], 'Run a command')
+        self.assertNotIn('permission_wait', self.delivery.history()[0])
+
+    def test_claude_can_publish_wait_after_the_request_hook(self):
+        sid = 'claude-transition'
+        self.claude_registry(sid, 'busy', time.time()-2)
+        def publish(_delay):
+            self.claude_registry(sid, 'waiting', time.time())
+        with patch.object(MOD.time, 'sleep', side_effect=publish):
+            self.admit(self.event(sid=sid, event='PermissionRequest'), platform='Claude')
+        self.assertTrue(self.render())
+        self.assertEqual(self.delivery.history()[0]['status'], 'permission')
+
+    def test_claude_unconfirmed_request_checks_live_activity_when_worker_starts(self):
+        sid = 'claude-late-registry'
+        self.admit(self.event(sid=sid, event='PermissionRequest'), platform='Claude')
+        self.claude_registry(sid, 'busy', time.time()-30)
+        self.assertFalse(self.render())
+        self.assertEqual(self.delivery.pending(), [])
+        self.assertFalse((self.root/'renders.jsonl').exists())
+
+    def test_claude_missing_or_unrelated_registry_keeps_the_hook_fallback(self):
+        self.claude_registry('other', 'busy', time.time()-1)
+        self.admit(self.event(sid='legacy', event='PermissionRequest'), platform='Claude')
+        self.assertTrue(self.render())
+        self.assertEqual(self.delivery.history()[0]['session_id'], 'legacy')
+
+    def test_claude_approval_filter_preserves_stock_delivery_modes(self):
+        self.claude_registry('terminal', 'busy', time.time()-10)
+        with patch.dict(os.environ, TERM_PROGRAM='Terminal'):
+            self.assertFalse(self.admit(self.event(sid='terminal', event='PermissionRequest'), platform='Claude'))
+        self.assertEqual(self.delivery.pending(), [])
+
+    def test_claude_recovery_never_sounds_an_already_answered_approval(self):
+        sid = 'claude-recovery'
+        self.claude_registry(sid, 'waiting', time.time()-2, waitingFor='permission prompt')
+        self.admit(self.event(sid=sid, event='PermissionRequest'), platform='Claude')
+        token, now = 'd'*32, time.time()
+        with self.delivery.database(True) as db:
+            db.execute('UPDATE jobs SET attempt=?,launched=?,pid=?', (token,now,123456))
+        (self.delivery.root/(token+'.ack.json')).write_text(json.dumps(dict(
+            attempt=token, pid=123456, shown_at=now, display=1, slot=0, visible=True, alpha=1)))
+        self.claude_registry(sid, 'busy', time.time())
+        self.assertTrue(self.render())
+        self.assertEqual(self.delivery.pending(), [])
+        self.assertEqual(self.delivery.history()[0]['status'], 'permission')
+        self.assertFalse((self.root/'renders.jsonl').exists())
+        self.assertEqual(self.delivery.players, [])
+
+    def test_claude_approval_cannot_borrow_a_question_wait(self):
+        sid = 'claude-question'
+        self.claude_registry(sid, 'waiting', time.time()-1, waitingFor='input needed')
+        self.admit(self.event(sid=sid, turn='', event='PermissionRequest', tool_name='AskUserQuestion'), platform='Claude')
+        self.admit(self.event(sid=sid, turn='', event='PermissionRequest', tool_name='Bash'), platform='Claude')
+        self.assertEqual([r['kind'] for r in self.records()], ['question'])
+        self.assertTrue(self.render())
+        self.assertEqual(self.delivery.history()[0]['status'], 'question')
+
+    def test_queued_claude_approval_expires_with_its_own_wait(self):
+        sid = 'claude-same-turn'
+        self.claude_registry(sid, 'waiting', time.time()-3, waitingFor='permission prompt')
+        self.admit(self.event(sid=sid, turn='', event='PermissionRequest', tool_name='Bash'), platform='Claude')
+        self.claude_registry(sid, 'waiting', time.time(), waitingFor='permission prompt')
+        self.admit(self.event(sid=sid, turn='', event='PermissionRequest', tool_name='Read'), platform='Claude')
+        self.assertFalse(self.render(), 'the first wait already ended')
+        self.assertTrue(self.render())
+        self.assertEqual(json.loads((self.root/'renders.jsonl').read_text())['args'][8], 'Read a file')
+        self.assertEqual(len(self.sounds()), 1)
+
+    def test_claude_answer_while_banner_opens_suppresses_sound_and_history(self):
+        sid = 'claude-race'
+        self.claude_registry(sid, 'waiting', time.time()-1, waitingFor='permission prompt')
+        self.admit(self.event(sid=sid, turn='', event='PermissionRequest'), platform='Claude')
+        (self.root/'render-mode').write_text('slow')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.render)
+            deadline = time.monotonic()+2
+            while not (self.root/'renders.jsonl').exists() and time.monotonic()<deadline:
+                time.sleep(.01)
+            self.assertTrue((self.root/'renders.jsonl').exists())
+            self.claude_registry(sid, 'waiting', time.time(), waitingFor='input needed')
+            self.assertFalse(pending.result(timeout=3))
+        self.assertEqual(self.delivery.history(), [])
+        self.assertFalse((self.root/'sounds.jsonl').exists())
+
     def test_claude_busy_ending_turn_settles_to_idle_and_shows_once(self):
         stop = time.time()
         self.claude_registry('claude-a', 'busy', stop - 10)
