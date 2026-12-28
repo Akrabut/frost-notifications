@@ -54,7 +54,15 @@ python3 install-delivery.py
 
 This installs the dispatcher and Codex bridge, adds **Frost Recent Notifications** to macOS Services, and enables delivery after installation succeeds. The default Services shortcut is Control–Option–Command–N; app shortcuts can conflict.
 
-**Codex:** merge the three event arrays from [`codex/hooks.json`](codex/hooks.json) into your existing Codex hooks file. Preserve unrelated entries. Review and trust the new commands through Codex's hook UI. Use `SessionStart`, `Stop`, and `PermissionRequest`; avoid duplicate Peon `notify` or subagent registrations. The delivery installer places the bridge at `$CODEX_HOME/peon-hook.sh`, or `$HOME/.codex/peon-hook.sh` by default. Frost does not write Codex trust hashes.
+**Codex** uses a bridge installed at `$CODEX_HOME/peon-hook.sh` (default `~/.codex/peon-hook.sh`). Merge the entries from [`codex/hooks.json`](codex/hooks.json) into your Codex `hooks.json`. Keep existing entries and add each Frost hook only once. Review and trust the new commands in Codex. The installer leaves hook registrations and trust settings to you.
+
+| Event | What it does |
+| --- | --- |
+| `SessionStart`, `Stop`, `PermissionRequest` | Set up the session and handle completions and approvals. |
+| `PreToolUse` | Alert when `request_user_input` pauses work for a question. |
+| `PostToolUse` | Close that question when answered. Alert when `request_user_input_async` successfully sends a question while work continues. |
+
+Keep the two tool matchers exactly as shown in the template. They restrict the bridge to question calls. Avoid duplicate Peon `notify` or subagent registrations.
 
 Verify compatibility, then finish a real turn in each app you use:
 
@@ -64,13 +72,16 @@ bash install.sh --doctor
 
 The doctor opens no windows. `bash install.sh --doctor --render` explicitly shows a short visual preview. A successful process exit cannot prove click-to-chat navigation; test that with a real banner.
 
-### Updating from v0.2.0
+### Updating from v0.2.0 or v0.2.1
 
-Run `git pull --ff-only` in the checkout you installed from, then `bash install.sh --doctor`. The next delivery worker picks up the Claude approval fix. Your existing hooks and settings stay in place.
+1. Run `git pull --ff-only` in the checkout you installed from. The next shared delivery worker picks up the Claude fix without changing Claude hooks.
+2. For Codex, rerun `python3 install-delivery.py` to refresh the installed copy of the bridge. Use the same checkout and environment as before.
+3. Add only the `PreToolUse` and `PostToolUse` groups from [`codex/hooks.json`](codex/hooks.json) to your existing Codex hooks and review them in Codex. If those events already exist, append the groups to their arrays.
+4. Run `bash install.sh --doctor` and check a question in a new chat.
 
 ### Updating from v0.1.0
 
-Update the checkout you installed from with `git pull --ff-only`. The linked renderer and dispatcher pick up the changes on the next launch. If you use the Claude bridge, rerun `python3 claude/install-hook.py` to pick up the limit hook, using the same settings path and environment as before. Run `bash install.sh --doctor` to check the installation.
+Follow the v0.2.x update steps above. If you use the Claude bridge, also rerun `python3 claude/install-hook.py` to pick up the limit hook, using the same settings path and environment as before.
 
 ### Custom locations
 
@@ -131,7 +142,8 @@ Delivery runs on demand. A later eligible hook or `resume` recovers queued work.
 Frost reads local chat metadata to resolve names and navigation. An unnamed chat can use a shortened opening-prompt label. Labels, links, pending records, and recent history remain on your machine. Debug logs and screenshots can contain chat text: see [privacy and stored data](docs/privacy.md) before sharing diagnostics.
 
 - **Response ready** means the main turn ended. Frost waits briefly for Claude to settle and checks activity in the same chat when available. Reported ongoing work, compaction, and idle reminders stay quiet. A chat can still resume after an alert has sounded.
-- **Needs approval** uses the live Claude session when shared delivery is enabled. Frost checks whether the same chat is waiting for permission, so automatic denials stay quiet. If the live status is unavailable, Frost falls back to the hook and a false alert is still possible. Questions continue to show **Input needed**.
+- **Input needed** covers question dialogs, confirmed Claude Desktop next-step questions, and Codex questions sent while work continues. Shared delivery gives these banners priority, the input sound, and 13 seconds on screen. A blocking Codex question closes when answered. A background question times out or closes at turn end. A question mark alone never triggers an alert.
+- **Needs approval** uses the live Claude session when shared delivery is enabled. Frost checks whether the same chat is waiting for permission, so automatic denials stay quiet. If the live status is unavailable, Frost falls back to the hook and a false alert is still possible.
 - Claude duration runs from the observed prompt to the final response, including waits. Codex uses the exact completed turn in its local history index or a matching completion in the verified session log. Missing or invalid timing stays hidden. Time spent waiting for a banner slot is excluded.
 - Saved names take priority. Codex can show a generated UI name that has not been saved; its local description fallback may differ. Unknown chats never borrow another chat's label.
 - Chat navigation depends on private app metadata and routes; app upgrades can require adjustments. CLI-only or ambiguous sessions may open the app instead of a chat.

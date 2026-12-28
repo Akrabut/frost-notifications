@@ -2,7 +2,9 @@
 
 Frost's runtime contains no analytics, remote logging, or hosted backend. It reads local Codex and Claude metadata to choose notification labels and chat navigation targets. Clicking a chat dispatches a local app URL. Peon and the agent apps have their own behavior and policies.
 
-For Claude desktop, Frost checks the local session record and process start time before using a live host ID. It verifies the saved conversation mapping and checks whether work has resumed. For Codex, Frost reads saved names, the active account's cached descriptions and workspace assignments, and per-turn timing. If the timing index is unavailable, it can read the last 256 KiB of a verified session log for a matching completion.
+For Claude Desktop, Frost checks the local session record and process start time before using a live host ID. It verifies the saved conversation mapping and checks whether work has resumed. To recognize next-step questions, shared delivery reads up to 256 KiB from the end of the matching chat transcript in Claude’s projects directory. It compares the closing reply and prompt with a successful next-step request in memory. If the match is uncertain, normal completion rules apply. Frost keeps the question, reply and Claude transcript path out of its delivery queue and history.
+
+For Codex, Frost reads saved names, the active account's cached descriptions and workspace assignments, and per-turn timing. If the timing index is unavailable, it can read the last 256 KiB of a verified session log for a matching completion. The question hooks discard the question text, options and answers before forwarding an event. Shared delivery hashes the chat, turn and tool call IDs together to identify repeated or answered requests.
 
 ## What stays on disk
 
@@ -11,7 +13,7 @@ Frost runtime state lives inside the configured Peon directory unless a diagnost
 | Location | Contents |
 | --- | --- |
 | `.label-parts/` | The stock Peon path writes platform, project, chat labels, and validated links here. It prunes files older than two days. Frost's desktop dispatcher receives labels directly for each event. |
-| `.frost-delivery/queue.sqlite` | Pending delivery records, completion identities, timing state, pending input turn IDs, and up to twenty shown-history labels, timestamps, statuses, and links. Pending Claude approvals can carry the start time of the permission wait. This time is excluded from history. Pending Codex records may temporarily include their rollout path until timing is resolved. |
+| `.frost-delivery/queue.sqlite` | Pending delivery records, completion identities, timing state, pending input turn IDs, hashed Codex question identifiers, and up to twenty shown-history labels, timestamps, statuses, and links. The history excludes question identifiers and the start time of a pending Claude permission wait. Pending Codex completions may temporarily include their rollout path until timing is resolved. |
 | `.frost-delivery/recent.json` | The most recently opened history window's snapshot. |
 | `.frost-delivery/*.meta.json` and `*.ack.json` | Temporary display details and acknowledgements for a delivery attempt. These can include labels, a chat link, elapsed time, and pattern and tint names. The worker removes the files after a successful display. Notification history excludes the artwork choices. |
 | `.frost-slots/` | Empty per-display/corner lock files. Do not remove while banners are visible. |

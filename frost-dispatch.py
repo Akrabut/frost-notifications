@@ -122,6 +122,91 @@ def claude_permission_wait(sid):
     return permission_wait(activity)
 
 
+def claude_stop_asks_user(payload):
+    """Match a successful Claude Desktop next-step box to this final reply."""
+    sid = payload.get('session_id')
+    prompt = payload.get('prompt_id')
+    reply = payload.get('last_assistant_message')
+    hint = payload.get('transcript_path')
+    if not all(isinstance(v, str) and v.strip() for v in (sid, prompt, reply, hint)):
+        return False
+    try:
+        if str(uuid.UUID(sid)) != sid:
+            return False
+        projects = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home()/'.claude') / 'projects'
+        path = Path(hint).resolve()
+        if path.parent.parent != projects.resolve() or path.name != sid + '.jsonl' or not path.is_file():
+            return False
+        with path.open('rb') as stream:
+            limit = 256 * 1024
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - limit))
+            lines = stream.read(limit).splitlines()
+        if not any(b'mcp__ccd_turn__wrap_up' in line for line in lines):
+            return False
+        # The hook and transcript must agree on the last reply. Never infer a
+        # question from punctuation, a failed tool, or an earlier user turn.
+        matched_reply = False
+        results = set()
+        continued = False
+        for line in reversed(lines):
+            row = json.loads(line)
+            if not isinstance(row, dict) or row.get('type') not in ('assistant', 'user'):
+                continue
+            message = row.get('message')
+            if row.get('sessionId') != sid or row.get('isSidechain') or not isinstance(message, dict):
+                return False
+            if row['type'] == 'user' and row.get('isMeta') is True and row.get('turnOrigin') == 'peer':
+                # A peer can start a new prompt without the user answering.
+                if not matched_reply or row.get('promptId') != prompt:
+                    return False
+                continued = True
+                prompt = None
+                continue
+            blocks = message.get('content')
+            if not isinstance(blocks, list) or not blocks or not all(isinstance(b, dict) for b in blocks):
+                return False
+            if not matched_reply:
+                if (row['type'] != 'assistant' or message.get('stop_reason') != 'end_turn' or
+                        not any(b.get('type') == 'text' and b.get('text') == reply for b in blocks)):
+                    return False
+                matched_reply = True
+            elif row['type'] == 'user':
+                if not row.get('promptId') or (prompt and row['promptId'] != prompt):
+                    return False
+                prompt = row['promptId']
+                for b in blocks:
+                    if b.get('type') != 'tool_result':
+                        return False
+                    if not b.get('is_error') and b.get('tool_use_id'):
+                        results.add(b['tool_use_id'])
+            else:
+                for b in reversed(blocks):
+                    if b.get('type') == 'thinking':
+                        continue
+                    if b.get('type') != 'tool_use' or b.get('name') != 'mcp__ccd_turn__wrap_up':
+                        continued = True
+                        continue
+                    args = b.get('input')
+                    ask = args.get('ask') if isinstance(args, dict) else None
+                    if b.get('id') not in results or not isinstance(ask, str) or not ask.strip():
+                        return False
+                    # The box may be the only place the question appears. If
+                    # work continued, require it again in the actual reply.
+                    return not continued or reply.rstrip().endswith(ask.strip())
+    except (OSError, ValueError, RuntimeError, TypeError):
+        pass  # Missing or changing transcript data keeps the normal completion.
+    return False
+
+
+def banner_kind(record):
+    # A next-step box is a Stop for settling, deduplication and cancellation.
+    # It asks for input without leaving an open permission dialog.
+    if record['kind'] == 'complete' and record['category'] == 'input.required':
+        return 'question'
+    return record['kind']
+
+
 def chat_url(platform, session, value):
     if not isinstance(value,str):return ''
     if platform=='Codex':
@@ -284,7 +369,7 @@ class Delivery:
         db.execute("""DELETE FROM jobs WHERE sid=? AND kind IN ('permission','question')
                       AND (?='' OR turn IN ('',?))""", (sid, turn, turn))
 
-    def observe(self, payload, now, platform=None):
+    def observe(self, payload, now, platform=None, question=None):
         transcript=payload.get('transcript_path')
         if ('agent_id' in payload or payload.get('hook_event_name') in ('SubagentStart','SubagentStop') or
             (isinstance(transcript,str) and '/subagents/' in transcript)):return None
@@ -303,7 +388,10 @@ class Delivery:
             if request and platform == 'Codex' and turn:
                 identity = json.dumps([platform, sid, turn])
                 if db.execute('SELECT 1 FROM seen WHERE identity=?', (identity,)).fetchone():
-                    return None  # An asynchronous approval for an already completed turn.
+                    return None  # A late request for an already completed turn.
+                if question and db.execute('SELECT 1 FROM seen WHERE identity IN (?,?)',
+                                           ('asked:' + question, 'answered:' + question)).fetchone():
+                    return None  # A replay cannot displace a newer turn's input.
             if event in ('Stop','StopFailure'):
                 db.execute('UPDATE sessions SET completed=? WHERE sid=?',(now,sid))
             if new_session or event in ('UserPromptSubmit', 'SessionEnd'):
@@ -322,10 +410,22 @@ class Delivery:
         sid=str(payload.get('session_id') or '')
         if not sid or platform not in BUNDLES:return False
         event=payload.get('hook_event_name')
+        question = None
+        if platform == 'Codex' and payload.get('question_id') and event in ('Notification', 'QuestionAnswered'):
+            # A turn can have several questions and approvals. The blocking
+            # tool's result closes just its own banner, even before Stop.
+            identity = json.dumps([sid, payload.get('turn_id'), payload['question_id']])
+            question = hashlib.sha256(identity.encode()).hexdigest()
+            if event == 'QuestionAnswered':
+                with self.database(True) as db:
+                    self.remember(db, 'answered:' + question, now)
+                    db.execute("""DELETE FROM jobs WHERE sid=? AND kind='question'
+                                  AND json_extract(record, '$.question_key')=?""", (sid, question))
+                return True
         # Only mark a Claude approval as pending after checking the live prompt.
         approval = platform == 'Claude' and event == 'PermissionRequest' and payload.get('tool_name') != 'AskUserQuestion'
         if not approval:
-            session=self.observe(payload,now,platform)
+            session=self.observe(payload,now,platform,question)
         definition=EVENTS.get(event)
         if platform == 'Claude':
             if event in ('PreCompact','PostCompact') or (event == 'Notification' and payload.get('notification_type') == 'idle_prompt'):
@@ -351,16 +451,22 @@ class Delivery:
             if wait_started == 0:
                 return True  # Consume automatic denials without falling back to stock Peon.
             session=self.observe(payload,now,platform)
+        if session is None:
+            return True
+        if platform == 'Claude' and event == 'Stop' and claude_stop_asks_user(payload):
+            definition = ('complete', 'input.required', 0)
         kind,category,priority=definition
         record=dict(session_id=sid,kind=kind,category=category,cwd=cwd,config_path=str(config_path),
                     permission_mode=str(payload.get('permission_mode') or ''),bundle_id=BUNDLES[platform])
-        if session is None or self.quiet(cfg,record,now):return True
+        if self.quiet(cfg,record,now):return True
         record.update(self.labels(payload,platform))
         if kind in INPUT_KINDS or (platform == 'Claude' and kind == 'complete'):
             record['generation'] = session['generation']
             record['started'] = session['started']
         if kind in INPUT_KINDS:
             record['input_turn'] = session['input_turn']
+        if question:
+            record['question_key'] = question
         if kind == 'permission':
             record['detail'] = APPROVAL_ACTIONS.get(str(payload.get('tool_name')), '')
             if wait_started is not None:
@@ -384,6 +490,11 @@ class Delivery:
                 current = db.execute('SELECT generation,started,input_turn FROM sessions WHERE sid=?',(sid,)).fetchone()
                 if current is None or any(current[key] != session[key] for key in current.keys()):
                     return True
+                if question:
+                    if db.execute('SELECT 1 FROM seen WHERE identity IN (?,?)',
+                                  ('asked:' + question, 'answered:' + question)).fetchone():
+                        return True
+                    self.remember(db, 'asked:' + question, now)
             if kind=='complete':
                 if platform == 'Codex' and turn:
                     # Close the race between observing Stop and committing its
@@ -411,8 +522,7 @@ class Delivery:
                 previous=db.execute('SELECT accepted FROM seen WHERE identity=?',(identity,)).fetchone()
                 duplicate=bool(previous and (turn or now-previous['accepted']<5))
                 if not duplicate:
-                    db.execute('INSERT OR REPLACE INTO seen VALUES(?,?)',(identity,now))
-                    db.execute('DELETE FROM seen WHERE identity NOT IN (SELECT identity FROM seen ORDER BY accepted DESC LIMIT 1000)')
+                    self.remember(db, identity, now)
                     if platform=='Claude':
                         record['completion_identity'] = identity
                         record['prompt_started'] = session['prompt_started']
@@ -436,6 +546,11 @@ class Delivery:
             try:self.start_worker()
             except OSError:pass
         return True
+
+    @staticmethod
+    def remember(db, identity, now):
+        db.execute('INSERT OR REPLACE INTO seen VALUES(?,?)', (identity, now))
+        db.execute('DELETE FROM seen WHERE identity NOT IN (SELECT identity FROM seen ORDER BY accepted DESC LIMIT 1000)')
 
     def start_worker(self):
         env=dict(os.environ,CLAUDE_PEON_DIR=str(self.peon_dir))
@@ -510,7 +625,7 @@ class Delivery:
         except (KeyError,ValueError,TypeError):return None
         record=json.loads(job['record'])
         history={k:record[k] for k in ('platform','project','chat','session_id','click_url','bundle_id')}
-        history.update(id=job['id'],timestamp=ack['shown_at'],status=record['kind'])
+        history.update(id=job['id'],timestamp=ack['shown_at'],status=banner_kind(record))
         sound=True
         with self.database(True) as db:
             if not db.execute('SELECT 1 FROM jobs WHERE id=? AND attempt=?',(job['id'],job['attempt'])).fetchone():return None
@@ -577,6 +692,9 @@ class Delivery:
     def superseded(self, record, registry, accepted, activity=None):
         """Check only activity in the chat that owns this banner."""
         with self.database() as db:
+            if record.get('question_key') and db.execute(
+                    'SELECT 1 FROM seen WHERE identity=?', ('answered:' + record['question_key'],)).fetchone():
+                return True
             session = db.execute('SELECT generation,started,input_turn FROM sessions WHERE sid=?',
                                  (record['session_id'],)).fetchone()
         if session is None or session['generation'] != record['generation']:
@@ -696,7 +814,8 @@ class Delivery:
         metadata={k:record[k] for k in ('platform','project','chat','click_url')}
         if self.recent_styles:
             metadata['recent_styles'] = self.recent_styles
-        if record['kind']=='complete' and valid_duration(record.get('duration_seconds')):
+        kind = banner_kind(record)
+        if kind=='complete' and valid_duration(record.get('duration_seconds')):
             metadata['duration_seconds']=record['duration_seconds']
         atomic_json(meta_path,metadata)
         with self.database(True) as db:
@@ -708,11 +827,11 @@ class Delivery:
         env=dict(os.environ,PEON_DIR=str(self.peon_dir),PEON_SESSION_ID=record['session_id'],
                  PEON_FROST_METADATA=str(meta_path),PEON_FROST_ACK_PATH=str(ack_path),PEON_FROST_ATTEMPT=attempt,
                  PEON_CLICK_COMMAND='')
-        duration = 13 if record['kind'] in INPUT_KINDS else setting_number(cfg.get('notification_dismiss_seconds'), 7)
+        duration = 13 if kind in INPUT_KINDS else setting_number(cfg.get('notification_dismiss_seconds'), 7)
         if isinstance(duration,float) and duration.is_integer():duration=int(duration)
-        color='red' if record['kind'] in ('permission','limit') else 'yellow' if record['kind']=='idle' else 'blue'
+        color='red' if kind in ('permission','limit') else 'yellow' if kind=='idle' else 'blue'
         args=[record['platform'],color,'',str(job['id']),str(duration),record['bundle_id'],'0','',
-              record.get('detail',''),str(cfg.get('notification_position') or 'top-right'),record['kind'],'false','',
+              record.get('detail',''),str(cfg.get('notification_position') or 'top-right'),kind,'false','',
               str(enabled(cfg.get('notification_close_button'))).lower()]
         try:
             child=subprocess.Popen((renderer_command or native_jxa()+[str(HERE/'mac-overlay-frost.js')])+args,

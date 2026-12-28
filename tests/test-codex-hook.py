@@ -4,6 +4,7 @@ import json
 import hashlib
 import os
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import subprocess
@@ -139,6 +140,49 @@ class CodexHookTests(unittest.TestCase):
                 forwarded = self.send(json.dumps(dict(hook_event_name=event, session_id="thread-123",
                                                       transcript_path="/session.jsonl")))
                 self.assertNotIn("transcript_path", forwarded)
+
+    def test_only_question_tools_match_the_new_registrations(self):
+        hooks = json.loads(BRIDGE.with_name('hooks.json').read_text())['hooks']
+        for event, expected in [('PreToolUse', ['request_user_input']),
+                                ('PostToolUse', ['request_user_input', 'request_user_input_async'])]:
+            names = ['request_user_input', 'request_user_input_async', 'send_message_to_user_async',
+                     'mcp__demo__request_user_input', 'request_user_input_later', 'Bash']
+            groups = hooks[event]
+            self.assertEqual([n for n in names if any(re.search(g['matcher'], n) for g in groups)], expected)
+
+    def test_codex_question_events_strip_choices_and_answers(self):
+        payload = dict(session_id='thread-123', turn_id='t', tool_use_id='call_1',
+                       tool_name='request_user_input', hook_event_name='PreToolUse',
+                       tool_input={'questions':[{'id':'q', 'question':'private question'}]})
+        sync = self.send(json.dumps(payload))
+        self.assertEqual((sync['hook_event_name'], sync['notification_type']), ('Notification', 'elicitation_dialog'))
+        payload.update(hook_event_name='PostToolUse', tool_response='{"answers":{"q":"private answer"}}')
+        answered = self.send(json.dumps(payload))
+        self.assertEqual(answered['hook_event_name'], 'QuestionAnswered')
+        payload.update(tool_name='request_user_input_async', tool_response='{"accepted":true}',
+                       tool_input={'questions':[{'title':'private question'}]})
+        sent = self.send(json.dumps(payload))
+        self.assertEqual((sent['hook_event_name'], sent['notification_type']), ('Notification', 'elicitation_dialog'))
+        for notice in (sync, answered, sent):
+            self.assertEqual(notice['session_id'], 'codex-thread-123')
+            self.assertEqual(notice['turn_id'], 't')
+            self.assertEqual(notice['question_id'], 'call_1')
+            self.assertNotIn('private question', str(notice))
+            self.assertNotIn('private answer', str(notice))
+            self.assertNotIn('tool_input', notice)
+            self.assertNotIn('tool_response', notice)
+
+    def test_codex_rejected_questions_and_progress_messages_stay_quiet(self):
+        payload = dict(session_id='thread-123', turn_id='t', tool_use_id='call_1',
+                       tool_name='request_user_input_async', hook_event_name='PostToolUse',
+                       tool_input={'questions':[{'title':'private question'}]}, tool_response='{"accepted":true}')
+        for changes in [dict(hook_event_name='PreToolUse'), dict(tool_response='{"accepted":false}'),
+                        dict(tool_response='failed'), dict(tool_name='send_message_to_user_async'),
+                        dict(agent_id='worker'), dict(tool_use_id='')]:
+            with self.subTest(changes=changes):
+                self.assertIsNone(self.send(json.dumps(dict(payload, **changes))))
+        self.make_classified_database('thread-123', dict(thread_source='subagent'))
+        self.assertIsNone(self.send(json.dumps(payload)))
 
     def test_malformed_or_nonobject_json_never_reaches_peon(self):
         for payload in ("{invalid", "", "[]", "null", '"string"'):

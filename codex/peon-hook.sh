@@ -33,7 +33,34 @@ event = str(d.get("hook_event_name", "")).strip()
 # Presence alone marks a subagent payload, even if its agent_id is empty or null.
 if "agent_id" in d or event in ("SubagentStart", "SubagentStop"):
     sys.exit(1)
-if event not in ("SessionStart", "SessionEnd", "Stop", "PermissionRequest"):
+question_id = None
+if event in ("PreToolUse", "PostToolUse"):
+    tool = d.get("tool_name")
+    question_id = d.get("tool_use_id")
+    if not isinstance(question_id, str) or not question_id.strip() or not d.get("turn_id"):
+        sys.exit(1)
+    if tool == "request_user_input" and event == "PostToolUse":
+        event = "QuestionAnswered"
+    else:
+        # Blocking questions pause before execution. Async requests return
+        # immediately, and only a successful send warrants a notification.
+        if tool == "request_user_input_async" and event == "PostToolUse":
+            response = d.get("tool_response")
+            if isinstance(response, str):
+                try:
+                    response = json.loads(response)
+                except ValueError:
+                    sys.exit(1)
+            if not isinstance(response, dict) or response.get("accepted") is not True:
+                sys.exit(1)
+        elif tool != "request_user_input" or event != "PreToolUse":
+            sys.exit(1)
+        args = d.get("tool_input")
+        questions = args.get("questions") if isinstance(args, dict) else None
+        if not isinstance(questions, list) or not questions:
+            sys.exit(1)
+        event = "Notification"
+elif event not in ("SessionStart", "SessionEnd", "Stop", "PermissionRequest"):
     sys.exit(1)
 
 sid = str(d.get("session_id", "") or d.get("turn_id", "") or "").strip()
@@ -111,7 +138,11 @@ transcript_path = d.get("transcript_path")
 if event == "Stop" and isinstance(transcript_path, str) and transcript_path.strip():
     out["transcript_path"] = transcript_path
 ntype = str(d.get("notification_type", "") or "")
-if ntype:
+if question_id:
+    out["question_id"] = question_id
+    if event == "Notification":
+        out["notification_type"] = "elicitation_dialog"
+elif ntype:
     out["notification_type"] = ntype
 if event == "PermissionRequest" and "tool_name" in d:
     out["tool_name"] = str(d["tool_name"] or "")
@@ -123,7 +154,7 @@ if event == "SessionStart":
 if event == "SessionEnd" and d.get("reason"):
     out["reason"] = str(d["reason"])
 msg = d.get("last_assistant_message")
-if isinstance(msg, str) and msg:
+if not question_id and isinstance(msg, str) and msg:
     out["completion_hash"] = hashlib.sha256(msg.encode()).hexdigest()
     out["transcript_summary"] = msg[:120]
 

@@ -305,6 +305,135 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(self.admit(self.event(event='Notification',notification_type='elicitation_url_dialog'),platform='Claude'))
         self.assertEqual([row['kind'] for row in self.records()],['question','question'])
 
+    def claude_box(self, ask='Which private choice?', answer='See the next step.'):
+        sid = 'be9b728e-0c39-4ee8-ac34-30b0b67e95d2'
+        path = self.root/'claude/projects/demo'/(sid+'.jsonl')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stop = self.event(sid=sid, turn='', prompt_id='prompt', transcript_path=str(path))
+        stop['last_assistant_message'] = answer
+        tool = dict(type='tool_use', name='mcp__ccd_turn__wrap_up', id='box', input=dict(ask=ask))
+        result = dict(type='tool_result', tool_use_id='box')
+        rows = [
+            dict(type='assistant', message=dict(content=[tool], stop_reason='tool_use')),
+            dict(type='user', promptId='prompt', message=dict(content=[result])),
+            dict(type='assistant', message=dict(content=[dict(type='thinking')], stop_reason='end_turn')),
+            dict(type='assistant', message=dict(content=[dict(type='text', text=answer)], stop_reason='end_turn')),
+        ]
+        for row in rows:
+            row['sessionId'] = sid
+        def save():
+            path.write_text(''.join(json.dumps(r)+'\n' for r in rows))
+        save()
+        return stop, rows, save
+
+    def test_claude_box_asks_for_input_even_when_the_reply_omits_the_question(self):
+        stop, _, _ = self.claude_box()
+        sid = stop['session_id']
+        self.admit(self.event(sid=sid, event='UserPromptSubmit'), now=time.time()-15, platform='Claude')
+        self.admit(stop, platform='Claude')
+        self.admit(stop, platform='Claude')
+        job, = self.delivery.pending()
+        self.assertEqual((job['priority'], self.records()[0]['category']), (0, 'input.required'))
+        self.assertGreater(job['ready'], job['accepted'])
+        self.assertNotIn('burst', self.records()[0])
+        self.claude_registry(sid, 'idle', time.time()+.01)
+        self.ready()
+        self.assertTrue(self.render())
+        rendered = json.loads((self.root/'renders.jsonl').read_text())
+        self.assertEqual((rendered['args'][10], rendered['args'][4]), ('question','13'))
+        self.assertNotIn('duration_seconds', rendered['metadata'])
+        self.assertEqual([r['status'] for r in self.delivery.history()], ['question'])
+        self.assertEqual(len(self.sounds()), 1)
+        with self.delivery.database() as db:
+            self.assertEqual(db.execute('SELECT category FROM sounds').fetchone()[0], 'input.required')
+            self.assertEqual(db.execute('SELECT prompt_started FROM sessions WHERE sid=?',(sid,)).fetchone()[0], 0)
+        for private in ('Which private choice?', 'See the next step.', stop['transcript_path']):
+            self.assertNotIn(private, str((job, rendered, self.delivery.history())))
+
+    def test_claude_box_cannot_reuse_an_old_or_unconfirmed_question(self):
+        for case in ('recap', 'failed', 'unrelated', 'other prompt', 'other chat', 'different reply',
+                     'sidechain', 'lookalike', 'missing', 'outside', 'bad input', 'question mark'):
+            with self.subTest(case=case):
+                stop, rows, save = self.claude_box(answer='A rhetorical question?')
+                tool = rows[0]['message']['content'][0]
+                result = rows[1]['message']['content'][0]
+                if case == 'recap': tool['input'] = {'recap':'Complete'}
+                if case == 'failed': result['is_error'] = True
+                if case == 'unrelated': result['tool_use_id'] = 'different'
+                if case == 'other prompt': rows[1]['promptId'] = 'previous'
+                if case == 'other chat': rows[0]['sessionId'] = 'other'
+                if case == 'different reply': stop['last_assistant_message'] = 'New response'
+                if case == 'sidechain': rows[0]['isSidechain'] = True
+                if case == 'lookalike': tool['name'] = 'mcp__other__wrap_up'
+                if case == 'bad input': tool['input'] = ['ask']
+                if case == 'question mark': del rows[:2]
+                save()
+                path = Path(stop['transcript_path'])
+                if case == 'missing': path.unlink()
+                if case == 'outside':
+                    outside = self.root/path.name
+                    path.rename(outside)
+                    path.symlink_to(outside)
+                try:
+                    self.assertFalse(MOD.claude_stop_asks_user(stop))
+                finally:
+                    if path.is_symlink(): path.unlink()
+
+    def test_only_a_repeated_question_survives_a_peer_continuation(self):
+        for answer, expected in [('Still waiting. Which private choice?', True), ('Done.', False)]:
+            stop, rows, save = self.claude_box(answer=answer)
+            rows.insert(2, dict(type='user', sessionId=stop['session_id'], isMeta=True,
+                                turnOrigin='peer', promptId='peer', message=dict(content='Update')))
+            stop['prompt_id'] = 'peer'
+            save()
+            self.assertEqual(MOD.claude_stop_asks_user(stop), expected)
+            rows[2]['isMeta'] = False
+            save()
+            self.assertFalse(MOD.claude_stop_asks_user(stop))
+
+    def test_claude_box_matches_only_the_latest_response_in_a_bounded_tail(self):
+        stop, rows, save = self.claude_box()
+        path = Path(stop['transcript_path'])
+        old = path.read_bytes()
+        path.write_bytes(b'x'*300000 + b'\n' + old)
+        self.assertTrue(MOD.claude_stop_asks_user(stop))
+        path.write_bytes(old + b'x'*300000 + b'\n')
+        self.assertFalse(MOD.claude_stop_asks_user(stop))
+        rows.insert(-1, dict(type='user', sessionId=stop['session_id'], promptId='prompt',
+                             message=dict(content=[dict(type='text', text='Continue')])))
+        save()
+        self.assertFalse(MOD.claude_stop_asks_user(stop))
+
+    def test_unfinished_claude_box_replaced_by_a_regular_completion(self):
+        stop, rows, save = self.claude_box()
+        self.admit(self.event(sid=stop['session_id'], event='UserPromptSubmit'), platform='Claude')
+        self.admit(stop, platform='Claude')
+        rows[0]['message']['content'][0]['input'] = {'recap':'Done'}
+        save()
+        self.admit(stop, platform='Claude')
+        self.ready()
+        self.assertTrue(self.render())
+        self.assertEqual(self.records(), [])
+        self.assertEqual([r['status'] for r in self.delivery.history()], ['complete'])
+        self.assertEqual(len(self.sounds()), 1)
+
+    def test_claude_box_obeys_input_settings_and_is_cancelled_on_resume(self):
+        stop, _, _ = self.claude_box()
+        self.cfg['categories'] = {'input.required':False}
+        self.config()
+        self.admit(stop, platform='Claude')
+        self.assertEqual(self.records(), [])
+        self.cfg['categories'] = {'task.complete':False}
+        self.config()
+        self.admit(stop, platform='Claude')
+        self.assertEqual(len(self.records()), 1)
+        self.admit(self.event(sid=stop['session_id'], event='UserPromptSubmit'), platform='Claude')
+        self.ready()
+        self.assertFalse(self.render())
+        self.assertEqual(self.records(), [])
+        self.assertFalse((self.root/'renders.jsonl').exists())
+        self.assertEqual(self.delivery.players, [])
+
     def test_delayed_input_cannot_reappear_after_a_terminal_event_or_new_prompt(self):
         for event in ('Stop','SessionEnd','UserPromptSubmit','StopFailure'):
             with self.subTest(event=event):
@@ -686,6 +815,49 @@ class DeliveryTests(unittest.TestCase):
         self.admit(self.event(turn='finished'))
         self.assertEqual([(row['kind'], row['turn']) for row in self.delivery.pending()],
                          [('permission', 'waiting'), ('complete', 'finished')])
+
+    def test_codex_answer_retires_only_the_matching_question(self):
+        def question(call, event='Notification'):
+            return self.event(event=event, notification_type='elicitation_dialog', question_id=call)
+        self.admit(question('one'))
+        self.admit(question('one'))
+        self.admit(question('two'))
+        self.admit(self.event(event='PermissionRequest'))
+        self.assertEqual(len(self.records()), 3)
+        self.assertTrue(self.admit(question('one', 'QuestionAnswered')))
+        self.assertEqual([r['kind'] for r in self.records()], ['question','permission'])
+        self.assertTrue(self.render())
+        self.assertEqual(self.delivery.history()[0]['status'], 'question')
+        self.assertNotIn('question_id', self.delivery.history()[0])
+        self.assertTrue(self.render())
+        self.assertEqual(self.delivery.history()[0]['status'], 'permission')
+        self.admit(question('one'))
+        self.assertEqual(self.records(), [])
+
+    def test_answered_codex_question_cannot_remain_visible_or_reappear(self):
+        self.renderer.write_text(FAKE_RENDERER + '\ntime.sleep(1.5)\n')
+        q = self.event(event='Notification', notification_type='elicitation_dialog', question_id='current')
+        self.admit(q)
+        self.assertTrue(self.render())
+        child, = self.delivery.children
+        self.admit(dict(q, hook_event_name='QuestionAnswered'))
+        self.delivery.retire_resumed_banners()
+        self.assertLess(child.wait(timeout=2), 0)
+        self.admit(q)
+        self.assertEqual(self.records(), [])
+        self.assertEqual(len(self.sounds()), 1)
+
+    def test_late_codex_question_after_stop_is_silent(self):
+        self.admit()
+        self.admit(self.event(event='Notification', notification_type='elicitation_dialog', question_id='late'))
+        self.assertEqual([r['kind'] for r in self.records()], ['complete'])
+
+    def test_old_codex_question_replay_cannot_cancel_a_new_approval(self):
+        q = self.event(event='Notification', notification_type='elicitation_dialog', question_id='old')
+        self.admit(q)
+        self.admit(self.event(event='PermissionRequest', turn='turn-b'))
+        self.admit(q)
+        self.assertEqual([(r['kind'], r['turn']) for r in self.delivery.pending()], [('permission','turn-b')])
 
     def test_priority_requests_admit_independently_with_longer_lifetime(self):
         self.admit()
